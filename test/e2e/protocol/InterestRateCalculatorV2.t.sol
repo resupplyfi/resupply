@@ -80,6 +80,31 @@ contract InterestRateCalculatorV2Test is Test {
         assertEq(secondRate, expectedRate, "second accrual should use stored shares as baseline");
     }
 
+    function test_GetNewRateUsesPairExchangeRateCachedThisBlock() public {
+        vault.setSharePrice(1.1e18);
+        pair.updateExchangeRate();
+        vault.setSharePrice(1.25e18);
+
+        (,, uint256 cachedRate) = pair.exchangeRateInfo();
+        uint256 expectedRate = calculator.getPairRateWithUnderlying(address(pair), uint256(0.1e18) / 1 days);
+        vm.prank(address(pair));
+        (uint64 newRate, uint128 newShares) = calculator.getNewRate(address(vault), 1 days, 1e18);
+
+        assertEq(newShares, cachedRate, "new shares should match the pair's exchange rate");
+        assertEq(newRate, expectedRate, "rate should be measured at the pair's exchange rate");
+    }
+
+    function test_GetNewRateIgnoresPairExchangeRateFromEarlierBlock() public {
+        pair.updateExchangeRate();
+        skip(1 days);
+        vault.setSharePrice(1.25e18);
+
+        vm.prank(address(pair));
+        (, uint128 newShares) = calculator.getNewRate(address(vault), 1 days, 1e18);
+
+        assertEq(newShares, vault.convertToShares(1e18), "new shares should be current vault shares");
+    }
+
     function _mockSfrxusdRate(uint256 ratePerSecond) internal {
         vm.etch(SFRXUSD, hex"00");
 
@@ -102,10 +127,23 @@ contract PairRateHarness {
     MockErc4626Vault public immutable collateral;
     CurrentRateInfo public currentRateInfo;
 
+    struct ExchangeRateInfo {
+        address oracle;
+        uint96 lastTimestamp;
+        uint256 exchangeRate;
+    }
+
+    ExchangeRateInfo public exchangeRateInfo;
+
     constructor(address _calculator, address _collateral) {
         calculator = InterestRateCalculatorV2(_calculator);
         collateral = MockErc4626Vault(_collateral);
         currentRateInfo = CurrentRateInfo({ lastTimestamp: uint64(block.timestamp), ratePerSec: 0, lastShares: uint128(collateral.convertToShares(1e18)) });
+    }
+
+    function updateExchangeRate() external {
+        exchangeRateInfo.lastTimestamp = uint96(block.timestamp);
+        exchangeRateInfo.exchangeRate = 1e36 / collateral.convertToAssets(1e18);
     }
 
     function addInterest() external returns (uint64 newRate) {
