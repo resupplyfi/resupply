@@ -15,7 +15,7 @@ contract InterestRateCalculatorV2 is IRateCalculator, CoreOwnable {
 
     uint256 internal constant _MAJOR = 2;
     uint256 internal constant _MINOR = 1;
-    uint256 internal constant _PATCH = 2;
+    uint256 internal constant _PATCH = 3;
 
     address public constant sfrxusd = address(0xcf62F905562626CfcDD2261162a51fd02Fc9c5b6);
 
@@ -120,11 +120,15 @@ contract InterestRateCalculatorV2 is IRateCalculator, CoreOwnable {
         //get new price of previous shares
         uint256 _newPrice = IERC4626(_vault).convertToAssets(_previousShares);
 
-        //align to the pair's exchange rate cache for one update per block
-        (, uint96 _cachedTime, uint256 _cachedShares) = IResupplyPair(msg.sender).exchangeRateInfo();
+        IResupplyPair pair = IResupplyPair(msg.sender);
+        (, uint96 _cachedTime, uint256 _cachedShares) = pair.exchangeRateInfo();
         if (_cachedTime == block.timestamp) {
-            _newShares = uint128(_cachedShares);
-            _newPrice = _previousShares * 1e18 / _cachedShares;
+            // Only v3.0.0 and v3.0.1 reuse this observation for the entire block.
+            (uint256 major, uint256 minor, uint256 patch) = pair.version();
+            if (major == 3 && minor == 0 && patch <= 1) {
+                _newShares = uint128(_cachedShares);
+                _newPrice = _previousShares * 1e18 / _cachedShares;
+            }
         }
 
         //get difference of same share count to see asset growth

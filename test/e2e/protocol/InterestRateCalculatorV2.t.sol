@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import { Test } from "lib/forge-std/src/Test.sol";
 import { InterestRateCalculatorV2 } from "src/protocol/InterestRateCalculatorV2.sol";
+import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
 import { IStakedFrax } from "src/interfaces/frax/IStakedFrax.sol";
 
 contract InterestRateCalculatorV2Test is Test {
@@ -87,11 +88,46 @@ contract InterestRateCalculatorV2Test is Test {
 
         (,, uint256 cachedRate) = pair.exchangeRateInfo();
         uint256 expectedRate = calculator.getPairRateWithUnderlying(address(pair), uint256(0.1e18) / 1 days);
-        vm.prank(address(pair));
-        (uint64 newRate, uint128 newShares) = calculator.getNewRate(address(vault), 1 days, 1e18);
+        for (uint256 patch = 0; patch <= 1; patch++) {
+            _mockPairVersion(3, 0, patch);
+            vm.prank(address(pair));
+            (uint64 newRate, uint128 newShares) = calculator.getNewRate(address(vault), 1 days, 1e18);
+            assertEq(newShares, cachedRate, "new shares should match the pair's exchange rate");
+            assertEq(newRate, expectedRate, "rate should be measured at the pair's exchange rate");
+        }
+    }
 
-        assertEq(newShares, cachedRate, "new shares should match the pair's exchange rate");
-        assertEq(newRate, expectedRate, "rate should be measured at the pair's exchange rate");
+    function test_RefreshingPairsUseLiveRateAndShares() public {
+        vault.setSharePrice(1.2e18);
+        pair.updateExchangeRate();
+
+        _mockPairVersion(3, 0, 2);
+        _assertLivePrice(1.1e18);
+        _assertLivePrice(1.3e18);
+        _mockPairVersion(3, 0, 4);
+        _assertLivePrice(1.1e18);
+        _assertLivePrice(1.3e18);
+    }
+
+    function test_LegacyCacheRuleIsLimitedToKnownVersions() public {
+        pair.updateExchangeRate();
+        _mockPairVersion(3, 1, 0);
+        _assertLivePrice(1.2e18);
+        _mockPairVersion(4, 0, 0);
+        _assertLivePrice(1.2e18);
+    }
+
+    function _assertLivePrice(uint256 price) internal {
+        vault.setSharePrice(price);
+        uint256 expectedRate = calculator.getPairRateWithUnderlying(address(pair), (price - 1e18) / 1 days);
+        vm.prank(address(pair));
+        (uint64 rate, uint128 shares) = calculator.getNewRate(address(vault), 1 days, 1e18);
+        assertEq(rate, expectedRate, "live interest rate");
+        assertEq(shares, vault.convertToShares(1e18), "live share baseline");
+    }
+
+    function _mockPairVersion(uint256 major, uint256 minor, uint256 patch) internal {
+        vm.mockCall(address(pair), abi.encodeCall(IResupplyPair.version, ()), abi.encode(major, minor, patch));
     }
 
     function test_GetNewRateIgnoresPairExchangeRateFromEarlierBlock() public {

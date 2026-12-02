@@ -34,7 +34,7 @@ contract ReplaceRateCalculator is SafeHelper, CreateXHelper, BaseAction {
 
         // 1. Deploy the rate calculator with the current calculator's settings
         calculator = _deploy(
-            "InterestRateCalculatorV2 v2.1.2",
+            "InterestRateCalculatorV2 v2.1.3",
             abi.encodePacked(
                 vm.getCode("InterestRateCalculatorV2.sol:InterestRateCalculatorV2"),
                 abi.encode(
@@ -47,6 +47,8 @@ contract ReplaceRateCalculator is SafeHelper, CreateXHelper, BaseAction {
                 )
             )
         );
+
+        require(calculator == Protocol.INTEREST_RATE_CALCULATOR_V2_1_3, "unexpected calculator address");
 
         // 2. Deploy the Guardian implementation and upgrade the proxy
         guardianImplementation = _deploy(
@@ -63,7 +65,7 @@ contract ReplaceRateCalculator is SafeHelper, CreateXHelper, BaseAction {
             )
         );
 
-        // 3. Set the new calculator on every pair
+        // 3. Switch each pair, then settle its pending interval with the replacement.
         address[] memory pairs = IResupplyRegistry(Protocol.REGISTRY).getAllPairAddresses();
         for (uint256 i = 0; i < pairs.length; i++) {
             addToBatch(
@@ -72,9 +74,10 @@ contract ReplaceRateCalculator is SafeHelper, CreateXHelper, BaseAction {
                     GuardianUpgradeable.setRateCalculator.selector,
                     pairs[i], // pair
                     calculator, // rate calculator
-                    true // accrue interest with the current calculator first
+                    false // preserve the current interest checkpoint
                 )
             );
+            addToBatch(pairs[i], abi.encodeCall(IResupplyPair.addInterest, (false)));
             require(IResupplyPair(pairs[i]).rateCalculator() == calculator, "rate calculator not set");
         }
 
