@@ -120,10 +120,10 @@ contract InterestRateCalculatorV2 is IRateCalculator, CoreOwnable {
         //get new price of previous shares
         uint256 _newPrice = IERC4626(_vault).convertToAssets(_previousShares);
 
+        //align to the pair's exchange rate cache for one update per block
         IResupplyPair pair = IResupplyPair(msg.sender);
         (, uint96 _cachedTime, uint256 _cachedShares) = pair.exchangeRateInfo();
         if (_cachedTime == block.timestamp) {
-            // Only v3.0.0 and v3.0.1 reuse this observation for the entire block.
             (uint256 major, uint256 minor, uint256 patch) = pair.version();
             if (major == 3 && minor == 0 && patch <= 1) {
                 _newShares = uint128(_cachedShares);
