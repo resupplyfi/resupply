@@ -30,6 +30,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         bool pauseIPWithdrawals;
         bool cancelRamp;
         bool updateRedemptionGuardSettings;
+        bool setRateCalculator;
     }
 
     event GuardianSet(address indexed newGuardian);
@@ -140,6 +141,19 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         );
     }
 
+    /**
+        @notice Set the interest rate calculator for a pair
+        @param _pair The pair to update
+        @param _rateCalculator The new rate calculator
+        @param _updateInterest Whether to accrue interest with the current calculator first
+     */
+    function setRateCalculator(address _pair, address _rateCalculator, bool _updateInterest) external onlyGuardian {
+        core.execute(
+            _pair,
+            abi.encodeWithSelector(IResupplyPair.setRateCalculator.selector, _rateCalculator, _updateInterest)
+        );
+    }
+
     function recoverERC20(IERC20 token) external onlyGuardian {
         token.safeTransfer(guardian, token.balanceOf(address(this)));
     }
@@ -170,6 +184,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         permissions.cancelRamp = hasPermission(address(0), IBorrowLimitController.cancelRamp.selector);
         permissions.updateRedemptionGuardSettings =
             hasPermission(redemptionHandler, IRedemptionHandler.updateGuardSettings.selector);
+        permissions.setRateCalculator = hasPermission(address(0), IResupplyPair.setRateCalculator.selector);
         return permissions;
     }
 

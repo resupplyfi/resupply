@@ -15,6 +15,7 @@ interface IGuardianUpgradeable {
         bool pauseIPWithdrawals;
         bool cancelRamp;
         bool updateRedemptionGuardSettings;
+        bool setRateCalculator;
     }
 
     function registry() external view returns (address);
@@ -36,4 +37,5 @@ interface IGuardianUpgradeable {
     function revokeSwapperApprovals(string calldata key) external;
     function setGuardedRegistryKey(string memory _key, bool _guarded) external;
     function updateRedemptionGuardSettings(bool guardEnabled, uint256 priceThreshold) external;
+    function setRateCalculator(address _pair, address _rateCalculator, bool _updateInterest) external;
 }
