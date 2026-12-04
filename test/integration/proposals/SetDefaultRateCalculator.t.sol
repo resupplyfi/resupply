@@ -3,8 +3,14 @@ pragma solidity 0.8.28;
 
 import { SetDefaultRateCalculator } from "script/proposals/SetDefaultRateCalculator.s.sol";
 import { Mainnet, Protocol } from "src/Constants.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { IAuthHook } from "src/interfaces/IAuthHook.sol";
+import { IERC4626 } from "src/interfaces/IERC4626.sol";
+import { IRateCalculator } from "src/interfaces/IRateCalculator.sol";
+import { ZeroRateCalculator } from "src/protocol/ZeroRateCalculator.sol";
 import { GuardianUpgradeable } from "src/dao/operators/GuardianUpgradeable.sol";
 import { ICore } from "src/interfaces/ICore.sol";
+import { IResupplyPairErrors } from "src/protocol/pair/IResupplyPairErrors.sol";
 import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
 import { IVoter } from "src/interfaces/IVoter.sol";
 import { ResupplyPairDeployer } from "src/protocol/ResupplyPairDeployer.sol";
@@ -14,12 +20,17 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
     SetDefaultRateCalculator public script;
     ResupplyPairDeployer public factory;
 
+    GuardianUpgradeable constant GUARDIAN = GuardianUpgradeable(Protocol.OPERATOR_GUARDIAN_PROXY);
+    address constant NORMAL = Protocol.INTEREST_RATE_CALCULATOR_V2_1_3;
+    ZeroRateCalculator zero;
+
     function setUp() public override {
         // Both deployments and the pair migration are final at the end of this block.
         vm.createSelectFork(vm.envString("MAINNET_URL"), 26_556_709);
         pairs = registry.getAllPairAddresses();
         factory = ResupplyPairDeployer(registry.getAddress("PAIR_DEPLOYER"));
         script = new SetDefaultRateCalculator();
+        zero = ZeroRateCalculator(script.zeroRateCalculator());
     }
 
     function test_RejectsProposalBeforeCalculatorDeployment() public {
@@ -31,7 +42,7 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
 
     function test_ProposalPayload() public view {
         IVoter.Action[] memory actions = script.buildProposalCalldata();
-        assertEq(actions.length, 2, "unexpected action count");
+        assertEq(actions.length, 3, "unexpected action count");
 
         ResupplyPairDeployer.ConfigData memory config = factory.defaultConfigData();
         assertEq(actions[0].target, address(factory), "wrong deployer target");
@@ -52,37 +63,39 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             "wrong deployer defaults"
         );
 
-        assertEq(actions[1].target, Protocol.CORE, "wrong permission target");
+        assertEq(actions[1].target, address(script.createXFactory()));
+        assertEq(actions[1].data, script.encodeCREATE3Deployment(script.SALT(), type(ZeroRateCalculator).creationCode));
+
+        assertEq(actions[2].target, Protocol.CORE, "wrong permission target");
         assertEq(
-            actions[1].data,
+            actions[2].data,
             abi.encodeWithSelector(
                 ICore.setOperatorPermissions.selector,
                 Protocol.OPERATOR_GUARDIAN_PROXY,
                 address(0), // any pair
                 IResupplyPair.setRateCalculator.selector,
-                false, // revoke
-                address(0) // auth hook
+                true, // authorized
+                address(zero) // auth hook
             ),
             "wrong Guardian permission"
         );
     }
 
-    function test_ProposalSetsDefaultAndRevokesGuardianPermission() public {
-        GuardianUpgradeable guardian = GuardianUpgradeable(Protocol.OPERATOR_GUARDIAN_PROXY);
-        GuardianUpgradeable.Permissions memory expectedPermissions = guardian.viewPermissions();
-        assertTrue(expectedPermissions.setRateCalculator, "Guardian permission already revoked");
-        expectedPermissions.setRateCalculator = false;
+    function _pass(IVoter.Action[] memory actions) internal {
+        uint256 id = createProposal(actions);
+        simulatePassingVote(id);
+        executeProposal(id);
+    }
 
-        ResupplyPairDeployer.ConfigData memory expectedConfig = factory.defaultConfigData();
-        assertNotEq(expectedConfig.rateCalculator, Protocol.INTEREST_RATE_CALCULATOR_V2_1_3, "default already updated");
-        expectedConfig.rateCalculator = Protocol.INTEREST_RATE_CALCULATOR_V2_1_3;
-
-        uint256 proposalId = createProposal(script.buildProposalCalldata());
-        simulatePassingVote(proposalId);
-        executeProposal(proposalId);
-
-        assertEq(abi.encode(factory.defaultConfigData()), abi.encode(expectedConfig), "deployer defaults");
-        assertEq(abi.encode(guardian.viewPermissions()), abi.encode(expectedPermissions), "Guardian permissions");
+    function test_ProposalInstallsHookAndKeepsOtherDefaults() public {
+        ResupplyPairDeployer.ConfigData memory expected = factory.defaultConfigData();
+        expected.rateCalculator = NORMAL;
+        _pass(script.buildProposalCalldata());
+        assertEq(abi.encode(factory.defaultConfigData()), abi.encode(expected));
+        assertEq(address(zero).codehash, keccak256(type(ZeroRateCalculator).runtimeCode));
+        (bool enabled, IAuthHook hook) = core.operatorPermissions(address(GUARDIAN), address(0), IResupplyPair.setRateCalculator.selector);
+        assertTrue(enabled);
+        assertEq(address(hook), address(zero));
 
         vm.prank(address(core));
         address newPair = factory.deployWithDefaultConfig(
@@ -91,10 +104,101 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             Mainnet.CONVEX_BOOSTER,
             Mainnet.CURVELEND_SFRXUSD_CRVUSD_ID
         );
-        assertEq(IResupplyPair(newPair).rateCalculator(), expectedConfig.rateCalculator, "new pair calculator");
+        assertEq(IResupplyPair(newPair).rateCalculator(), NORMAL);
+    }
 
-        vm.prank(guardian.guardian());
-        vm.expectRevert("!authorized");
-        guardian.setRateCalculator(pairs[0], Protocol.INTEREST_RATE_CALCULATOR_V2_1_3, false);
+    function test_OnlyPausedRegisteredPairsCanEnterZeroWithoutAccruing() public {
+        _pass(script.buildProposalCalldata());
+        address pair = pairs[2];
+        address unregistered = makeAddr("unregistered");
+        vm.mockCall(unregistered, abi.encodeCall(IResupplyPair.name, ()), abi.encode(IResupplyPair(pair).name()));
+
+        vm.startPrank(GUARDIAN.guardian());
+        vm.expectRevert("Auth PreHook Failed");
+        GUARDIAN.setRateCalculator(unregistered, address(zero), false);
+        vm.expectRevert("Auth PreHook Failed");
+        GUARDIAN.setRateCalculator(pair, address(zero), false);
+        GUARDIAN.pausePair(pair);
+        vm.expectRevert("Auth PreHook Failed");
+        GUARDIAN.setRateCalculator(pair, address(zero), true);
+        GUARDIAN.setRateCalculator(pair, address(zero), false);
+        vm.expectRevert("Auth PreHook Failed");
+        GUARDIAN.setRateCalculator(pair, NORMAL, false);
+        vm.stopPrank();
+    }
+
+    function test_LegacyPairEmergencyAndRecovery() public {
+        _roundTrip(IResupplyPair(pairs[2])); // CurveLend crvUSD/sUSDe, v3.0.0
+    }
+
+    function test_RefreshingPairEmergencyAndRecovery() public {
+        _roundTrip(IResupplyPair(pairs[19])); // CurveLendV2 crvUSD/sDOLA, v3.0.4
+    }
+
+    function _roundTrip(IResupplyPair pair) internal {
+        _pass(script.buildProposalCalldata());
+        IERC20 underlying = IERC20(pair.underlying());
+        uint256 loan = 4 * pair.minimumBorrowAmount();
+        deal(address(underlying), user, 2 * loan);
+        vm.startPrank(user);
+        underlying.approve(address(pair), 2 * loan);
+        uint256 shares = pair.borrow(loan, 2 * loan, user);
+        IERC20(Protocol.STABLECOIN).approve(address(pair), type(uint256).max);
+        vm.stopPrank();
+
+        (uint128 debt,) = pair.totalBorrow();
+        skip(1 days);
+        // Neither a failed old calculator nor an unreadable share price should prevent the freeze.
+        address vault = pair.collateral();
+        vm.mockCallRevert(NORMAL, abi.encodeWithSelector(IRateCalculator.getNewRate.selector), "old calculator offline");
+        vm.mockCallRevert(vault, abi.encodeCall(IERC4626.convertToShares, (1e18)), "vault offline");
+        vm.startPrank(GUARDIAN.guardian());
+        GUARDIAN.pausePair(address(pair));
+        GUARDIAN.setRateCalculator(address(pair), address(zero), false);
+        vm.stopPrank();
+        (uint64 timestamp, uint64 rate,) = pair.currentRateInfo();
+        assertEq(timestamp, block.timestamp);
+        assertEq(rate, 0);
+        (uint128 frozenDebt,) = pair.totalBorrow();
+        assertEq(frozenDebt, debt);
+
+        skip(2 days);
+        vm.startPrank(user);
+        vm.expectPartialRevert(IResupplyPairErrors.InsufficientDebtAvailable.selector);
+        pair.borrow(loan, 0, user);
+        uint256 repaid = pair.repay(shares / 2, user);
+        vm.stopPrank();
+        assertGt(repaid, 0);
+        (uint128 remaining,) = pair.totalBorrow();
+        assertEq(remaining, debt - repaid);
+        vm.prank(address(core));
+        vm.expectRevert("vault offline");
+        zero.checkpointForRecovery(pair);
+        vm.clearMockedCalls();
+
+        // A checkpoint already recorded this block cannot be overwritten with a new share price.
+        (,, uint128 staleShares) = pair.currentRateInfo();
+        vm.mockCall(vault, abi.encodeCall(IERC4626.convertToShares, (1e18)), abi.encode(uint256(staleShares) + 1));
+        vm.prank(address(core));
+        vm.expectRevert("stale share baseline");
+        zero.checkpointForRecovery(pair);
+        vm.clearMockedCalls();
+
+        IVoter.Action[] memory recovery = new IVoter.Action[](2);
+        recovery[0] = IVoter.Action(address(zero), abi.encodeCall(zero.checkpointForRecovery, (pair)));
+        recovery[1] = IVoter.Action(address(pair), abi.encodeCall(pair.setRateCalculator, (NORMAL, false)));
+        _pass(recovery);
+        (uint64 restart,, uint128 baseline) = pair.currentRateInfo();
+        assertEq(restart, block.timestamp);
+        assertEq(baseline, IERC4626(vault).convertToShares(1e18));
+        (uint128 restoredDebt,) = pair.totalBorrow();
+        assertEq(restoredDebt, remaining);
+
+        skip(1 hours);
+        vm.prank(address(pair));
+        (uint64 expectedRate,) = IRateCalculator(NORMAL).getNewRate(vault, 1 hours, baseline);
+        (uint256 interest,,,) = pair.addInterest(false);
+        assertGt(interest, 0);
+        assertEq(interest, uint256(remaining) * expectedRate * 1 hours / 1e18);
     }
 }
