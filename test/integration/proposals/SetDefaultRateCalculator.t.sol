@@ -42,7 +42,7 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
 
     function test_ProposalPayload() public view {
         IVoter.Action[] memory actions = script.buildProposalCalldata();
-        assertEq(actions.length, 3, "unexpected action count");
+        assertEq(actions.length, 4, "unexpected action count");
 
         ResupplyPairDeployer.ConfigData memory config = factory.defaultConfigData();
         assertEq(actions[0].target, address(factory), "wrong deployer target");
@@ -79,6 +79,15 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             ),
             "wrong Guardian permission"
         );
+
+        assertEq(actions[3].target, Protocol.CORE);
+        assertEq(
+            actions[3].data,
+            abi.encodeCall(
+                ICore.setOperatorPermissions,
+                (address(GUARDIAN), address(0), IVoter.setMinTimeBetweenProposals.selector, false, IAuthHook(address(0)))
+            )
+        );
     }
 
     function _pass(IVoter.Action[] memory actions) internal {
@@ -105,6 +114,20 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             Mainnet.CURVELEND_SFRXUSD_CRVUSD_ID
         );
         assertEq(IResupplyPair(newPair).rateCalculator(), NORMAL);
+    }
+
+    function test_ProposalRevokesGuardianCooldownPermission() public {
+        uint256 cooldown = voter.minTimeBetweenProposals();
+        bytes4 selector = IVoter.setMinTimeBetweenProposals.selector;
+        assertTrue(GUARDIAN.hasPermission(address(voter), selector));
+
+        _pass(script.buildProposalCalldata());
+
+        assertEq(voter.minTimeBetweenProposals(), cooldown);
+        assertFalse(GUARDIAN.hasPermission(address(voter), selector));
+        vm.prank(address(GUARDIAN));
+        vm.expectRevert("!authorized");
+        core.execute(address(voter), abi.encodeCall(IVoter.setMinTimeBetweenProposals, (cooldown + 1)));
     }
 
     function test_OnlyPausedRegisteredPairsCanEnterZeroWithoutAccruing() public {

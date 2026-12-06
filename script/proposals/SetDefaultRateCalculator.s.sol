@@ -21,7 +21,8 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
     function run() public isBatch(deployer) {
         proposeVote(
             buildProposalCalldata(),
-            "Set the default IR calculator to v2.1.3 and limit Guardian rate changes to 0% on paused pairs"
+            "Set the default IR calculator to v2.1.3, limit Guardian rate changes to 0% on paused pairs, "
+            "and revoke Guardian control of the proposal cooldown"
         );
         if (deployMode == DeployMode.PRODUCTION) executeBatch(true);
     }
@@ -32,7 +33,7 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
         ResupplyPairDeployer pairFactory = ResupplyPairDeployer(registry.getAddress("PAIR_DEPLOYER"));
         ResupplyPairDeployer.ConfigData memory config = pairFactory.defaultConfigData();
 
-        actions = new IVoter.Action[](3);
+        actions = new IVoter.Action[](4);
 
         // Change only the calculator in the deployer's current defaults.
         actions[0] = IVoter.Action({
@@ -67,5 +68,13 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
                 zeroRateCalculator() // auth hook
             )
         });
+
+        // Revoke the Guardian's wildcard permission to change the time between proposals.
+        actions[3] = setOperatorPermission(
+            Protocol.OPERATOR_GUARDIAN_PROXY,
+            address(0), // any target
+            IVoter.setMinTimeBetweenProposals.selector,
+            false // revoke
+        );
     }
 }
