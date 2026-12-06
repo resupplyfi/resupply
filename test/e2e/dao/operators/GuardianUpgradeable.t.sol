@@ -85,6 +85,7 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         setOperatorPermission(address(guardianContract), address(0), IBorrowLimitController.cancelRamp.selector, true);
         setOperatorPermission(address(guardianContract), address(0), IInsurancePool.setWithdrawTimers.selector, true);
         setOperatorPermission(address(guardianContract), address(redemptionHandler), IRedemptionHandler.updateGuardSettings.selector, true);
+        setOperatorPermission(address(guardianContract), address(0), IResupplyPair.setRateCalculator.selector, true);
     }
 
     function test_GuardianSet() public {
@@ -244,6 +245,7 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         assertTrue(permissions.updateProposalDescription, "updateProposalDescription should be true");
         // assertTrue(permissions.setRegistryAddress, "setRegistryAddress should be true");
         assertTrue(permissions.revokeSwapperApprovals, "revokeSwapperApprovals should be true");
+        assertTrue(permissions.setRateCalculator, "setRateCalculator should be true");
     }
 
     function test_ViewPermissions_NoPermissions() public {
@@ -371,6 +373,21 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         vm.prank(address(1));
         vm.expectRevert("!guardian");
         guardianContract.updateRedemptionGuardSettings(false, 900e16);
+    }
+
+    function test_SetRateCalculator() public {
+        address newCalculator = address(0xCA1C);
+
+        vm.prank(guardian);
+        guardianContract.setRateCalculator(address(pair), newCalculator, true);
+
+        assertEq(pair.rateCalculator(), newCalculator);
+    }
+
+    function test_SetRateCalculator_NotGuardian() public {
+        vm.prank(address(1));
+        vm.expectRevert("!guardian");
+        guardianContract.setRateCalculator(address(pair), address(0xCA1C), true);
     }
 
     function test_SetGuardedRegistryKey() public {
