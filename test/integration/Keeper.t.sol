@@ -4,9 +4,9 @@ pragma solidity 0.8.28;
 import { Setup } from "test/integration/Setup.sol";
 import { Upgrades } from "@openzeppelin/foundry-upgrades/Upgrades.sol";
 import { Options } from "@openzeppelin/foundry-upgrades/Options.sol";
+import { Initializable } from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import { KeeperV1 } from "src/helpers/keepers/KeeperV1.sol";
 import { KeeperV2 } from "src/helpers/keepers/KeeperV2.sol";
-import { Initializable } from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 
 contract KeeperTest is Setup {
     address proxy;
