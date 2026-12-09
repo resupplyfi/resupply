@@ -21,8 +21,7 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
     function run() public isBatch(deployer) {
         proposeVote(
             buildProposalCalldata(),
-            "Set the default IR calculator to v2.1.3, limit Guardian rate changes to 0% on paused pairs, "
-            "and revoke Guardian control of the proposal cooldown"
+            "Default to IR v2.1.3 and restrict Guardian rate and cooldown permissions"
         );
         if (deployMode == DeployMode.PRODUCTION) executeBatch(true);
     }
