@@ -16,6 +16,8 @@ interface ICurvePoolView {
 }
 
 contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest {
+    // Both swap routes satisfy the proposal's price limits at this mainnet block.
+    uint256 internal constant FORK_BLOCK = 26_589_213;
     uint256 internal constant FULL_BPS = 10_000;
     uint16 internal constant MAX_DEVIATION_BPS = 4;
     uint16 internal constant EXECUTION_BUFFER_BPS = 4;
@@ -33,7 +35,7 @@ contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest
     TreasuryStableDiversification internal diversifier;
 
     function setUp() public override {
-        super.setUp();
+        vm.createSelectFork(vm.envString("MAINNET_URL"), FORK_BLOCK);
 
         proposalScript = new CurveProposalTreasuryStableDiversification();
         diversifier = new TreasuryStableDiversification(
