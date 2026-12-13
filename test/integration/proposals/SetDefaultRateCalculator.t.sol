@@ -150,6 +150,29 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         vm.stopPrank();
     }
 
+    function test_CoreCanAuthorizeAnotherOperatorWithTheSameRestrictions() public {
+        _pass(script.buildProposalCalldata());
+        address pair = pairs[2];
+        address operator = makeAddr("replacementOperator");
+        bytes memory allowedCall = abi.encodeCall(IResupplyPair.setRateCalculator, (address(zero), false));
+
+        vm.prank(GUARDIAN.guardian());
+        GUARDIAN.pausePair(pair);
+        vm.prank(operator);
+        vm.expectRevert("!authorized");
+        core.execute(pair, allowedCall);
+
+        vm.prank(address(core));
+        core.setOperatorPermissions(operator, pair, IResupplyPair.setRateCalculator.selector, true, zero);
+
+        vm.startPrank(operator);
+        vm.expectRevert("Auth PreHook Failed");
+        core.execute(pair, abi.encodeCall(IResupplyPair.setRateCalculator, (NORMAL, false)));
+        core.execute(pair, allowedCall);
+        vm.stopPrank();
+        assertEq(IResupplyPair(pair).rateCalculator(), address(zero));
+    }
+
     function _freeze(IResupplyPair pair) internal {
         (uint64 lastCheckpoint,,) = pair.currentRateInfo();
         vm.startPrank(GUARDIAN.guardian());

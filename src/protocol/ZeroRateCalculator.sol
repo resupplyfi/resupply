@@ -9,7 +9,7 @@ import { IRateCalculator } from "src/interfaces/IRateCalculator.sol";
 import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
 import { IResupplyRegistry } from "src/interfaces/IResupplyRegistry.sol";
 
-/// @notice The Guardian may switch a paused, registered pair to this calculator at 0% interest.
+/// @notice Operators authorized by Core may switch paused, registered pairs to this calculator at 0% interest.
 contract ZeroRateCalculator is IRateCalculator, IAuthHook {
     string public constant name = "ZeroRateCalculator";
 
@@ -22,10 +22,14 @@ contract ZeroRateCalculator is IRateCalculator, IAuthHook {
         return (1, 0, 0);
     }
 
-    function preHook(address operator, address target, bytes calldata data) external view returns (bool) {
+    function preHook(address, address target, bytes calldata data) external view returns (bool) {
         IResupplyPair pair = IResupplyPair(target);
-        return operator == Protocol.OPERATOR_GUARDIAN_PROXY
-            && keccak256(data) == keccak256(abi.encodeCall(IResupplyPair.setRateCalculator, (address(this), false)))
+        bytes memory allowedCall = abi.encodeCall(
+            IResupplyPair.setRateCalculator,
+            (address(this), false)
+        );
+
+        return keccak256(data) == keccak256(allowedCall)
             && IResupplyRegistry(Protocol.REGISTRY).pairsByName(pair.name()) == target
             && pair.borrowLimit() == 0;
     }
