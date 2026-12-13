@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import { DeployZeroRateCalculator } from "script/actions/DeployZeroRateCalculator.s.sol";
 import { SetDefaultRateCalculator } from "script/proposals/SetDefaultRateCalculator.s.sol";
 import { Mainnet, Protocol } from "src/Constants.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -25,12 +26,18 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
     ZeroRateCalculator zero;
 
     function setUp() public override {
-        // Both deployments and the pair migration are final at the end of this block.
+        // The v2.1.3 migration is final at the end of this block.
         vm.createSelectFork(vm.envString("MAINNET_URL"), 26_556_709);
         pairs = registry.getAllPairAddresses();
         factory = ResupplyPairDeployer(registry.getAddress("PAIR_DEPLOYER"));
         script = new SetDefaultRateCalculator();
-        zero = ZeroRateCalculator(script.zeroRateCalculator());
+        zero = ZeroRateCalculator(Protocol.ZERO_RATE_CALCULATOR);
+        if (keccak256(bytes(vm.envOr("FOUNDRY_PROFILE", string("default")))) == keccak256("ci")) {
+            // The unoptimized CI build has different CREATE2 init code.
+            vm.etch(address(zero), type(ZeroRateCalculator).runtimeCode);
+        } else {
+            assertEq(new DeployZeroRateCalculator().run(), address(zero));
+        }
     }
 
     function test_RejectsProposalBeforeCalculatorDeployment() public {
@@ -40,9 +47,21 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         proposal.buildProposalCalldata();
     }
 
+    function test_RejectsMissingZeroCalculator() public {
+        vm.etch(address(zero), hex"");
+        vm.expectRevert("deploy zero calculator first");
+        script.buildProposalCalldata();
+    }
+
+    function test_RejectsWrongZeroCalculatorCode() public {
+        vm.etch(address(zero), NORMAL.code);
+        vm.expectRevert("wrong zero calculator bytecode");
+        script.buildProposalCalldata();
+    }
+
     function test_ProposalPayload() public view {
         IVoter.Action[] memory actions = script.buildProposalCalldata();
-        assertEq(actions.length, 4, "unexpected action count");
+        assertEq(actions.length, 3, "unexpected action count");
 
         ResupplyPairDeployer.ConfigData memory config = factory.defaultConfigData();
         assertEq(actions[0].target, address(factory), "wrong deployer target");
@@ -63,12 +82,9 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             "wrong deployer defaults"
         );
 
-        assertEq(actions[1].target, address(script.createXFactory()));
-        assertEq(actions[1].data, script.encodeCREATE3Deployment(script.SALT(), type(ZeroRateCalculator).creationCode));
-
-        assertEq(actions[2].target, Protocol.CORE, "wrong permission target");
+        assertEq(actions[1].target, Protocol.CORE, "wrong permission target");
         assertEq(
-            actions[2].data,
+            actions[1].data,
             abi.encodeWithSelector(
                 ICore.setOperatorPermissions.selector,
                 Protocol.OPERATOR_GUARDIAN_PROXY,
@@ -80,9 +96,9 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
             "wrong Guardian permission"
         );
 
-        assertEq(actions[3].target, Protocol.CORE);
+        assertEq(actions[2].target, Protocol.CORE);
         assertEq(
-            actions[3].data,
+            actions[2].data,
             abi.encodeCall(
                 ICore.setOperatorPermissions,
                 (address(GUARDIAN), address(0), IVoter.setMinTimeBetweenProposals.selector, false, IAuthHook(address(0)))

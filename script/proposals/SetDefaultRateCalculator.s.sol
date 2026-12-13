@@ -1,38 +1,44 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { BaseProposal } from "script/proposals/BaseProposal.sol";
+import { Script } from "forge-std/Script.sol";
+import { console } from "forge-std/console.sol";
+import { PermissionHelper } from "script/utils/PermissionHelper.sol";
 import { Protocol } from "src/Constants.sol";
-import { CreateXHelper } from "script/utils/CreateXHelper.sol";
 import { ICore } from "src/interfaces/ICore.sol";
+import { IResupplyRegistry } from "src/interfaces/IResupplyRegistry.sol";
 import { ZeroRateCalculator } from "src/protocol/ZeroRateCalculator.sol";
 import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
 import { IVoter } from "src/interfaces/IVoter.sol";
 import { ResupplyPairDeployer } from "src/protocol/ResupplyPairDeployer.sol";
 
-contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
-    // Core is the permissioned CreateX deployer for this governance action.
-    bytes32 public constant SALT = bytes32(abi.encodePacked(Protocol.CORE, bytes1(0), bytes11("ZeroRateV1")));
+contract SetDefaultRateCalculator is Script {
+    string public constant DESCRIPTION = "Set the default rate calculator and limit Guardian control over rate changes and the proposal cooldown";
 
-    function zeroRateCalculator() public view returns (address) {
-        return computeCreate3AddressFromSaltPreimage(SALT, Protocol.CORE, true, false);
+    function run() external {
+        IVoter.Action[] memory actions = buildProposalCalldata();
+
+        vm.startBroadcast();
+        (, address proposer,) = vm.readCallers();
+        uint256 proposalId = IVoter(Protocol.VOTER).createNewProposal(proposer, actions, DESCRIPTION);
+        vm.stopBroadcast();
+
+        console.log("Proposal created by:", proposer);
+        console.log("Proposal ID:", proposalId);
     }
 
-    function run() public isBatch(deployer) {
-        proposeVote(
-            buildProposalCalldata(),
-            "Set the default rate calculator and limit Guardian control over rate changes and the proposal cooldown"
-        );
-        if (deployMode == DeployMode.PRODUCTION) executeBatch(true);
-    }
-
-    function buildProposalCalldata() public view override returns (IVoter.Action[] memory actions) {
+    function buildProposalCalldata() public view returns (IVoter.Action[] memory actions) {
+        require(block.chainid == 1, "mainnet only");
         address calculator = Protocol.INTEREST_RATE_CALCULATOR_V2_1_3;
         require(calculator.code.length > 0, "deploy calculator first");
+        address zero = Protocol.ZERO_RATE_CALCULATOR;
+        require(zero.code.length > 0, "deploy zero calculator first");
+        require(zero.codehash == keccak256(type(ZeroRateCalculator).runtimeCode), "wrong zero calculator bytecode");
+        IResupplyRegistry registry = IResupplyRegistry(Protocol.REGISTRY);
         ResupplyPairDeployer pairFactory = ResupplyPairDeployer(registry.getAddress("PAIR_DEPLOYER"));
         ResupplyPairDeployer.ConfigData memory config = pairFactory.defaultConfigData();
 
-        actions = new IVoter.Action[](4);
+        actions = new IVoter.Action[](3);
 
         // Change only the calculator in the deployer's current defaults.
         actions[0] = IVoter.Action({
@@ -49,14 +55,8 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
             )
         });
 
-        // Deploy the immutable zero-rate calculator and authorization hook at the same address.
-        actions[1] = IVoter.Action({
-            target: address(createXFactory),
-            data: encodeCREATE3Deployment(SALT, type(ZeroRateCalculator).creationCode)
-        });
-
         // Replace proposal 32's unrestricted grant with the checked emergency switch.
-        actions[2] = IVoter.Action({
+        actions[1] = IVoter.Action({
             target: Protocol.CORE,
             data: abi.encodeWithSelector(
                 ICore.setOperatorPermissions.selector,
@@ -64,12 +64,12 @@ contract SetDefaultRateCalculator is BaseProposal, CreateXHelper {
                 address(0), // any target passing the hook
                 IResupplyPair.setRateCalculator.selector,
                 true, // authorized
-                zeroRateCalculator() // auth hook
+                zero // auth hook
             )
         });
 
         // Revoke the Guardian's wildcard permission to change the time between proposals.
-        actions[3] = setOperatorPermission(
+        actions[2] = PermissionHelper.buildOperatorPermissionAction(
             Protocol.OPERATOR_GUARDIAN_PROXY,
             address(0), // any target
             IVoter.setMinTimeBetweenProposals.selector,
