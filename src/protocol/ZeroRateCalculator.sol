@@ -12,6 +12,7 @@ import { IResupplyRegistry } from "src/interfaces/IResupplyRegistry.sol";
 /// @notice Operators authorized by Core may switch paused, registered pairs to this calculator at 0% interest.
 contract ZeroRateCalculator is IRateCalculator, IAuthHook {
     string public constant name = "ZeroRateCalculator";
+    uint256 private constant MIN_QUOTE_GAS = 300_000;
 
     modifier onlyCore() {
         require(msg.sender == Protocol.CORE, "!core");
@@ -40,10 +41,13 @@ contract ZeroRateCalculator is IRateCalculator, IAuthHook {
     }
 
     function getNewRate(address vault, uint256, uint256 previousShares) external view returns (uint64, uint128) {
-        // A failed vault quote must not block repayment. Reserve gas to return the previous baseline.
-        try this.liveShares{gas: gasleft() / 2}(vault) returns (uint128 shares) {
+        // Reserve gas for repayment if the vault consumes its entire quote budget.
+        uint256 quoteGas = gasleft() / 2;
+        try this.liveShares{gas: quoteGas}(vault) returns (uint128 shares) {
             return (0, shares);
         } catch {
+            // An underfunded quote could lock in a stale baseline for the rest of the block.
+            require(quoteGas >= MIN_QUOTE_GAS, "insufficient gas for quote");
             return (0, SafeCast.toUint128(previousShares));
         }
     }

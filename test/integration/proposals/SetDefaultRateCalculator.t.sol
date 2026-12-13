@@ -201,6 +201,28 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         assertEq(rate, 0);
     }
 
+    function test_OnlyFailedQuotesRequireMinimumGas() public {
+        _pass(script.buildProposalCalldata());
+        address vault = IResupplyPair(pairs[2]).collateral();
+        bytes memory quote = abi.encodeCall(IERC4626.convertToShares, (1e18));
+        uint128 previousShares = 1e18;
+        vm.mockCallRevert(vault, quote, "vault offline");
+
+        // Only half of the call's gas goes to the quote, even if the vault reverts immediately.
+        vm.expectRevert("insufficient gas for quote");
+        zero.getNewRate{gas: 500_000}(vault, 1 days, previousShares);
+
+        (uint64 rate, uint128 shares) = zero.getNewRate{gas: 700_000}(vault, 1 days, previousShares);
+        assertEq(rate, 0);
+        assertEq(shares, previousShares);
+
+        vm.clearMockedCalls();
+        vm.mockCall(vault, quote, abi.encode(previousShares + 1));
+        (rate, shares) = zero.getNewRate{gas: 500_000}(vault, 1 days, previousShares);
+        assertEq(rate, 0);
+        assertEq(shares, previousShares + 1);
+    }
+
     function test_RecoveryCheckpointsAnIdlePair() public {
         _pass(script.buildProposalCalldata());
         IResupplyPair pair = IResupplyPair(pairs[2]);
