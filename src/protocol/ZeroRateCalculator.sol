@@ -30,9 +30,8 @@ contract ZeroRateCalculator is IRateCalculator, IAuthHook {
             && pair.borrowLimit() == 0;
     }
 
-    function postHook(bytes calldata, address, address target, bytes calldata) external onlyCore returns (bool) {
-        // Settle the unbooked interval at zero immediately after the switch.
-        IResupplyPair(target).addInterest(false);
+    // Keep the emergency switch independent of accrual. Anyone can checkpoint the pair afterward.
+    function postHook(bytes calldata, address, address, bytes calldata) external pure returns (bool) {
         return true;
     }
 

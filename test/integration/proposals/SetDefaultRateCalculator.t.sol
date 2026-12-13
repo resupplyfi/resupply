@@ -150,6 +150,42 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         vm.stopPrank();
     }
 
+    function _freeze(IResupplyPair pair) internal {
+        (uint64 lastCheckpoint,,) = pair.currentRateInfo();
+        vm.startPrank(GUARDIAN.guardian());
+        GUARDIAN.pausePair(address(pair));
+        GUARDIAN.setRateCalculator(address(pair), address(zero), false);
+        vm.stopPrank();
+
+        assertEq(pair.rateCalculator(), address(zero));
+        (uint64 timestamp,,) = pair.currentRateInfo();
+        assertEq(timestamp, lastCheckpoint);
+    }
+
+    function test_GuardianCanSwitchWhenCheckpointReverts() public {
+        _pass(script.buildProposalCalldata());
+        IResupplyPair pair = IResupplyPair(pairs[2]);
+        vm.mockCallRevert(address(pair), abi.encodeCall(pair.addInterest, (false)), "checkpoint offline");
+        _freeze(pair);
+        vm.clearMockedCalls();
+
+        // A separate permissionless checkpoint settles the entire interval at zero.
+        vm.prank(user);
+        (uint256 interest,,,) = pair.addInterest(false);
+        assertEq(interest, 0);
+        (uint64 timestamp, uint64 rate,) = pair.currentRateInfo();
+        assertEq(timestamp, block.timestamp);
+        assertEq(rate, 0);
+    }
+
+    function test_RecoveryCheckpointsAnIdlePair() public {
+        _pass(script.buildProposalCalldata());
+        IResupplyPair pair = IResupplyPair(pairs[2]);
+        _freeze(pair);
+        // No one interacts with the pair until the recovery vote executes.
+        _recover(pair);
+    }
+
     function test_LegacyPairEmergencyAndRecovery() public {
         _roundTrip(IResupplyPair(pairs[2])); // CurveLend crvUSD/sUSDe, v3.0.0
     }
@@ -175,13 +211,7 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         address vault = pair.collateral();
         vm.mockCallRevert(NORMAL, abi.encodeWithSelector(IRateCalculator.getNewRate.selector), "old calculator offline");
         vm.mockCallRevert(vault, abi.encodeCall(IERC4626.convertToShares, (1e18)), "vault offline");
-        vm.startPrank(GUARDIAN.guardian());
-        GUARDIAN.pausePair(address(pair));
-        GUARDIAN.setRateCalculator(address(pair), address(zero), false);
-        vm.stopPrank();
-        (uint64 timestamp, uint64 rate,) = pair.currentRateInfo();
-        assertEq(timestamp, block.timestamp);
-        assertEq(rate, 0);
+        _freeze(pair);
         (uint128 frozenDebt,) = pair.totalBorrow();
         assertEq(frozenDebt, debt);
 
@@ -192,6 +222,9 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         uint256 repaid = pair.repay(shares / 2, user);
         vm.stopPrank();
         assertGt(repaid, 0);
+        (uint64 timestamp, uint64 rate,) = pair.currentRateInfo();
+        assertEq(timestamp, block.timestamp);
+        assertEq(rate, 0);
         (uint128 remaining,) = pair.totalBorrow();
         assertEq(remaining, debt - repaid);
         vm.prank(address(core));
@@ -207,12 +240,18 @@ contract SetDefaultRateCalculatorTest is BaseProposalTest {
         zero.checkpointForRecovery(pair);
         vm.clearMockedCalls();
 
+        _recover(pair);
+    }
+
+    function _recover(IResupplyPair pair) internal {
+        (uint128 remaining,) = pair.totalBorrow();
         IVoter.Action[] memory recovery = new IVoter.Action[](2);
         recovery[0] = IVoter.Action(address(zero), abi.encodeCall(zero.checkpointForRecovery, (pair)));
         recovery[1] = IVoter.Action(address(pair), abi.encodeCall(pair.setRateCalculator, (NORMAL, false)));
         _pass(recovery);
         (uint64 restart,, uint128 baseline) = pair.currentRateInfo();
         assertEq(restart, block.timestamp);
+        address vault = pair.collateral();
         assertEq(baseline, IERC4626(vault).convertToShares(1e18));
         (uint128 restoredDebt,) = pair.totalBorrow();
         assertEq(restoredDebt, remaining);
