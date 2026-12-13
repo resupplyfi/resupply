@@ -12,11 +12,7 @@ import {Test} from "forge-std/Test.sol";
 import {Core} from "src/dao/Core.sol";
 import {Treasury} from "src/dao/Treasury.sol";
 import {TreasuryStableDiversification} from "src/dao/TreasuryStableDiversification.sol";
-
-interface ICurvePoolView {
-    function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
-    function stored_rates() external view returns (uint256[] memory);
-}
+import {ITreasuryCurvePool, TreasurySwapFixture} from "test/utils/TreasurySwapFixture.sol";
 
 contract MockDiversificationToken is ERC20 {
     uint8 private immutable _TOKEN_DECIMALS;
@@ -992,7 +988,7 @@ contract TreasuryStableDiversificationTest is Test {
     }
 }
 
-contract TreasuryStableDiversificationMainnetForkTest is Test {
+contract TreasuryStableDiversificationMainnetForkTest is TreasurySwapFixture {
     uint256 internal constant FULL_BPS = 10_000;
     uint256 internal constant MAX_DEVIATION_BPS = 4;
     uint16 internal constant EXECUTION_BUFFER_BPS = 4;
@@ -1066,24 +1062,25 @@ contract TreasuryStableDiversificationMainnetForkTest is Test {
         vm.prank(address(core));
         diversifier.setTargets(targets);
 
-        uint256[] memory sdolaScrvRates = ICurvePoolView(SDOLA_SCRVUSD_POOL).stored_rates();
+        _balanceSwapPools(diversifier);
+        uint256[] memory sdolaScrvRates = ITreasuryCurvePool(SDOLA_SCRVUSD_POOL).stored_rates();
         assertApproxEqAbs(sdolaScrvRates[0], IERC4626(SCRVUSD).convertToAssets(1e18), 1);
         assertApproxEqAbs(sdolaScrvRates[1], IERC4626(SDOLA).convertToAssets(1e18), 1);
 
-        uint256[] memory sfrxUsdRates = ICurvePoolView(FRXUSD_SFRXUSD_POOL).stored_rates();
+        uint256[] memory sfrxUsdRates = ITreasuryCurvePool(FRXUSD_SFRXUSD_POOL).stored_rates();
         assertApproxEqAbs(sfrxUsdRates[0], IERC4626(SFRXUSD).convertToAssets(1e18), 1);
         assertEq(sfrxUsdRates[1], 1e18);
 
         uint256 sdolaSourceAssets = amount * targets[0].weight / diversifier.totalWeight();
         uint256 expectedScrvUsdShares = IERC4626(SCRVUSD).convertToShares(sdolaSourceAssets);
         uint256 expectedScrvUsdAssets = IERC4626(SCRVUSD).convertToAssets(expectedScrvUsdShares);
-        uint256 expectedSdolaShares = ICurvePoolView(SDOLA_SCRVUSD_POOL).get_dy(0, 1, expectedScrvUsdShares);
+        uint256 expectedSdolaShares = ITreasuryCurvePool(SDOLA_SCRVUSD_POOL).get_dy(0, 1, expectedScrvUsdShares);
         uint256 minSdolaShares = IERC4626(SDOLA).convertToShares(expectedScrvUsdAssets)
             * (FULL_BPS - MAX_DEVIATION_BPS) / FULL_BPS;
 
         uint256 sfrxUsdSourceAssets = amount * targets[1].weight / diversifier.totalWeight();
-        uint256 expectedFrxUsd = ICurvePoolView(CRVUSD_FRXUSD_POOL).get_dy(1, 0, sfrxUsdSourceAssets);
-        uint256 expectedSfrxUsdShares = ICurvePoolView(FRXUSD_SFRXUSD_POOL).get_dy(1, 0, expectedFrxUsd);
+        uint256 expectedFrxUsd = ITreasuryCurvePool(CRVUSD_FRXUSD_POOL).get_dy(1, 0, sfrxUsdSourceAssets);
+        uint256 expectedSfrxUsdShares = ITreasuryCurvePool(FRXUSD_SFRXUSD_POOL).get_dy(1, 0, expectedFrxUsd);
         uint256 minSfrxUsdShares = IERC4626(SFRXUSD).convertToShares(expectedFrxUsd * 1e18 / MAX_PRICE)
             * (FULL_BPS - EXECUTION_BUFFER_BPS) / FULL_BPS;
 

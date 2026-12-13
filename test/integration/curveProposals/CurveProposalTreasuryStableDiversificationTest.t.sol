@@ -4,18 +4,12 @@ pragma solidity 0.8.28;
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IERC4626 } from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import { Mainnet } from "src/Constants.sol";
-import { TreasuryStableDiversification } from "src/dao/TreasuryStableDiversification.sol";
+import { ICurveStableSwapPool, TreasuryStableDiversification } from "src/dao/TreasuryStableDiversification.sol";
 import { CurveProposalTreasuryStableDiversification } from "script/proposals/curve/CurveProposalTreasuryStableDiversification.s.sol";
 import { BaseCurveProposalTest } from "test/integration/curveProposals/BaseCurveProposalTest.sol";
+import { ITreasuryCurvePool, TreasurySwapFixture } from "test/utils/TreasurySwapFixture.sol";
 
-interface ICurvePoolView {
-    // forge-lint: disable-next-line(mixed-case-function)
-    function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
-    // forge-lint: disable-next-line(mixed-case-function)
-    function stored_rates() external view returns (uint256[] memory);
-}
-
-contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest {
+contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest, TreasurySwapFixture {
     uint256 internal constant FULL_BPS = 10_000;
     uint16 internal constant MAX_DEVIATION_BPS = 4;
     uint16 internal constant EXECUTION_BUFFER_BPS = 4;
@@ -64,6 +58,7 @@ contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest
     }
 
     function test_CanSwapTreasuryCrvUsdToSdolaAndSfrxUsdAfterProposal() public {
+        _balanceSwapPools(diversifier);
         uint256 amount = 100e18;
         deal(Mainnet.CRVUSD_ERC20, CURVE_TREASURY, amount);
 
@@ -71,22 +66,22 @@ contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest
         uint256 treasurySdolaBefore = IERC20(SDOLA).balanceOf(CURVE_TREASURY);
         uint256 treasurySfrxUsdBefore = IERC20(SFRXUSD).balanceOf(CURVE_TREASURY);
 
-        uint256[] memory sdolaScrvRates = ICurvePoolView(SDOLA_SCRVUSD_POOL).stored_rates();
+        uint256[] memory sdolaScrvRates = ITreasuryCurvePool(SDOLA_SCRVUSD_POOL).stored_rates();
         assertApproxEqAbs(sdolaScrvRates[0], IERC4626(Mainnet.SCRVUSD_ERC20).convertToAssets(1e18), 1);
         assertApproxEqAbs(sdolaScrvRates[1], IERC4626(SDOLA).convertToAssets(1e18), 1);
 
-        uint256[] memory sfrxUsdRates = ICurvePoolView(FRXUSD_SFRXUSD_POOL).stored_rates();
+        uint256[] memory sfrxUsdRates = ITreasuryCurvePool(FRXUSD_SFRXUSD_POOL).stored_rates();
         assertApproxEqAbs(sfrxUsdRates[0], IERC4626(SFRXUSD).convertToAssets(1e18), 1);
         assertEq(sfrxUsdRates[1], 1e18);
 
         uint256 expectedScrvUsdShares = IERC4626(Mainnet.SCRVUSD_ERC20).convertToShares(25e18);
         uint256 expectedScrvUsdAssets = IERC4626(Mainnet.SCRVUSD_ERC20).convertToAssets(expectedScrvUsdShares);
-        uint256 expectedSdolaShares = ICurvePoolView(SDOLA_SCRVUSD_POOL).get_dy(0, 1, expectedScrvUsdShares);
+        uint256 expectedSdolaShares = ITreasuryCurvePool(SDOLA_SCRVUSD_POOL).get_dy(0, 1, expectedScrvUsdShares);
         uint256 minSdolaShares = IERC4626(SDOLA).convertToShares(expectedScrvUsdAssets)
             * (FULL_BPS - MAX_DEVIATION_BPS) / FULL_BPS;
 
-        uint256 expectedFrxUsd = ICurvePoolView(CRVUSD_FRXUSD_POOL).get_dy(1, 0, 75e18);
-        uint256 expectedSfrxUsdShares = ICurvePoolView(FRXUSD_SFRXUSD_POOL).get_dy(1, 0, expectedFrxUsd);
+        uint256 expectedFrxUsd = ITreasuryCurvePool(CRVUSD_FRXUSD_POOL).get_dy(1, 0, 75e18);
+        uint256 expectedSfrxUsdShares = ITreasuryCurvePool(FRXUSD_SFRXUSD_POOL).get_dy(1, 0, expectedFrxUsd);
         uint256 minSfrxUsdShares = IERC4626(SFRXUSD).convertToShares(expectedFrxUsd * 1e18 / MAX_PRICE)
             * (FULL_BPS - EXECUTION_BUFFER_BPS) / FULL_BPS;
 
@@ -106,6 +101,30 @@ contract CurveProposalTreasuryStableDiversificationTest is BaseCurveProposalTest
         assertEq(IERC20(FRXUSD).balanceOf(address(diversifier)), 0);
         assertEq(IERC20(SDOLA).balanceOf(address(diversifier)), 0);
         assertEq(IERC20(SFRXUSD).balanceOf(address(diversifier)), 0);
+    }
+
+    function test_OverpricedFrxUsdRevertsEntireTreasurySwap() public {
+        _balanceSwapPools(diversifier);
+        deal(Mainnet.CRVUSD_ERC20, CURVE_TREASURY, 100e18);
+        uint256 sdolaBefore = IERC20(SDOLA).balanceOf(CURVE_TREASURY);
+        uint256 sfrxUsdBefore = IERC20(SFRXUSD).balanceOf(CURVE_TREASURY);
+
+        // Replay the frxUSD per crvUSD price from block 26,582,673 with a matching EMA.
+        bytes memory rawPrice = abi.encode(uint256(997_812_905_324_766_752));
+        vm.mockCall(CRVUSD_FRXUSD_POOL, abi.encodeCall(ICurveStableSwapPool.last_price, (0)), rawPrice);
+        vm.mockCall(CRVUSD_FRXUSD_POOL, abi.encodeCall(ICurveStableSwapPool.price_oracle, (0)), rawPrice);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TreasuryStableDiversification.TreasuryStableDiversification_PriceOutOfRange.selector,
+                1_002_191_888_542_994_336, // crvUSD per frxUSD, rounded up
+                MAX_PRICE
+            )
+        );
+        diversifier.swap(100e18);
+
+        assertEq(IERC20(Mainnet.CRVUSD_ERC20).balanceOf(CURVE_TREASURY), 100e18);
+        assertEq(IERC20(SDOLA).balanceOf(CURVE_TREASURY), sdolaBefore);
+        assertEq(IERC20(SFRXUSD).balanceOf(CURVE_TREASURY), sfrxUsdBefore);
     }
 
     function _buildTargets() internal pure returns (TreasuryStableDiversification.Target[] memory targets) {
