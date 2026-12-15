@@ -67,6 +67,14 @@ contract SearchHandlerMock {
     }
 }
 
+/// @dev Uses all the gas it is given.
+contract GasBurningHandlerMock {
+    function previewRedeem(address, uint256) external view returns (uint256, uint256, uint256) {
+        while (gasleft() > 0) {}
+        return (0, 0, 0);
+    }
+}
+
 contract EmptyPairMock is RedemptionPairMock {
     constructor(address _underlying, address _collateral) RedemptionPairMock(_underlying, _collateral) {}
 
@@ -310,6 +318,23 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertFalse(canExec);
         assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.SearchFailed));
         assertTrue(incomplete);
+    }
+
+    function test_Search_RevertsWhenAPreviewRunsOutOfGas() public {
+        address pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
+        _syntheticFunding(SYNTHETIC_DEPTH, address(new GasBurningHandlerMock()), _pairs(pair));
+        _configure(_configNoGasCap(1e18));
+
+        // Counting the preview as reverted would hide that the call needed more gas. Forge's default
+        // gas allowance is effectively unlimited, so give the call an RPC-sized limit.
+        vm.expectRevert("out of gas");
+        keeper.checker{ gas: 50_000_000 }();
+    }
+
+    function test_Checker_RevertsWithTooLittleGas() public {
+        _configure(_config(1e15));
+        (bool success,) = address(operator).staticcall{ gas: 5_000_000 }(abi.encodeCall(IRedemptionOperatorKeeper.checker, ()));
+        assertFalse(success);
     }
 
     function test_Search_QuotesEveryRouteIndependently() public {

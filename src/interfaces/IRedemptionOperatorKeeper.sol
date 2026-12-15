@@ -7,7 +7,8 @@ pragma solidity 0.8.28;
 /// 2. Each block, `eth_call` `checker()` with `gasPrice` (or `maxFeePerGas`) set to the fee the
 ///    transaction would pay, at least the next block's base fee. Leave `from` unset, because clients
 ///    check the sender's balance against that price. Without a gas price, clients simulate a zero base
-///    fee, so `checker` returns `GasPriceNotSet`.
+///    fee, so `checker` returns `GasPriceNotSet`. Leave the gas limit at the client's cap (50M by
+///    default); with too little gas the call reverts with "out of gas" rather than search partially.
 /// 3. When `canExec` is true, send `execPayload` unchanged to the operator, with `maxFeePerGas` no
 ///    higher than `maxGasPrice`. Estimate the gas limit: `KeeperConfig.executionGas` prices gas and
 ///    is not a limit. A payload is for immediate use; it fails once another execution lands.

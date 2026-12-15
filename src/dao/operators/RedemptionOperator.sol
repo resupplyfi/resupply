@@ -434,6 +434,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         if (redeemAmount < candidate.minimumRedemption) return 0;
 
         search.previews++;
+        uint256 gasBefore = gasleft();
         // Legacy vaults can revert on low liquidity. Skip only this pair at this size.
         try IRedemptionHandler(search.handler).previewRedeem(candidate.pair, redeemAmount) returns (uint256 underlyingAmount, uint256 collateralShares, uint256) {
             if (underlyingAmount == 0) return 0;
@@ -445,6 +446,9 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             search.previewsUsable++;
             return underlyingAmount;
         } catch {
+            // A preview that ran out of gas leaves at most 1/64 of the gas it started with. Fail the
+            // whole call, so a low gas limit cannot pass for a reverted preview.
+            require(gasleft() > gasBefore / 64, "out of gas");
             search.previewsReverted++;
             return 0;
         }
