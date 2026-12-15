@@ -13,18 +13,17 @@ import { IUpgradeOperator } from "src/interfaces/IUpgradeOperator.sol";
 
 /// @notice Initial policy for the upgrade. The manager can replace it with setKeeperConfig.
 function initialKeeperConfig() pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
-    uint128[] memory sizes = new uint128[](9);
-    sizes[0] = 5000e18;
-    sizes[1] = 7500e18;
-    sizes[2] = 12_500e18;
-    sizes[3] = 20_000e18;
-    sizes[4] = 30_000e18;
-    sizes[5] = 50_000e18;
-    sizes[6] = 80_000e18;
-    sizes[7] = 160_000e18;
-    sizes[8] = 320_000e18;
+    uint128[] memory sizes = new uint128[](8);
+    sizes[0] = 7500e18;
+    sizes[1] = 12_500e18;
+    sizes[2] = 17_500e18;
+    sizes[3] = 30_000e18;
+    sizes[4] = 40_000e18;
+    sizes[5] = 60_000e18;
+    sizes[6] = 120_000e18;
+    sizes[7] = 240_000e18;
     return IRedemptionOperatorKeeper.KeeperConfig({
-        minProfit: 10e18, // crvUSD
+        minProfit: 5e18, // crvUSD
         executionGas: 1_600_000, // pricing assumption
         maxGasShareBps: 5000, // half the expected profit
         sizes: sizes

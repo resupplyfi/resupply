@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 import { Test } from "forge-std/Test.sol";
 import { Upgrades } from "@openzeppelin/foundry-upgrades/Upgrades.sol";
 import { UpgradeRedemptionOperator, initialKeeperConfig } from "script/actions/UpgradeRedemptionOperator.s.sol";
-import { Protocol } from "src/Constants.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { Mainnet, Protocol } from "src/Constants.sol";
 import { IRedemptionOperator } from "src/interfaces/IRedemptionOperator.sol";
 import { IRedemptionOperatorKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
 
@@ -31,11 +32,6 @@ contract UpgradeRedemptionOperatorTest is Test {
         assertEq(abi.encode(operator.keeperConfig()), abi.encode(initialKeeperConfig()));
         assertEq(operator.executionCount(), 0);
 
-        // The legacy single-size reads must still succeed at the incident block.
-        for (uint256 size = 5000; size <= 80_000; size += 5000) {
-            operator.isProfitable(size * 1e18);
-        }
-
         // At this block some legacy previews revert, but the remaining quotes are unprofitable.
         vm.txGasPrice(1 gwei);
         (bool canExec, bytes memory payload,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete, uint256 expectedProfit) = operator.checker();
@@ -47,6 +43,25 @@ contract UpgradeRedemptionOperatorTest is Test {
 
         vm.expectRevert("unexpected implementation");
         script.run();
+    }
+
+    function test_Upgrade_ExecutesHealthyQuoteDespiteFailedPreviews() public {
+        vm.createSelectFork(vm.envString("MAINNET_URL"), 26_566_870);
+        new UpgradeRedemptionOperator().run();
+        IRedemptionOperator operator = IRedemptionOperator(Protocol.OPERATOR_REDEMPTION_PROXY);
+        vm.txGasPrice(532_089_390); // Effective price of the next block's redemption.
+        (bool ready, bytes memory payload,,, bool incomplete, uint256 profit) = operator.checker();
+        assertTrue(ready);
+        assertTrue(incomplete);
+        assertGe(profit, 5e18);
+        assertLt(profit, 10e18);
+
+        uint256 beforeBalance = IERC20(Mainnet.CRVUSD_ERC20).balanceOf(Protocol.TREASURY);
+        vm.prank(0x051C42Ee7A529410a10E5Ec11B9E9b8bA7cbb795);
+        (bool success, bytes memory result) = address(operator).call(payload);
+        assertTrue(success);
+        assertEq(abi.decode(result, (uint256)), profit);
+        assertEq(IERC20(Mainnet.CRVUSD_ERC20).balanceOf(Protocol.TREASURY) - beforeBalance, profit);
     }
 
     function test_Checker_GasOnFork() public {

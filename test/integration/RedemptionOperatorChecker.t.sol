@@ -11,6 +11,7 @@ import { IRedemptionHandler } from "src/interfaces/IRedemptionHandler.sol";
 import { IERC4626 } from "src/interfaces/IERC4626.sol";
 import { ICurveExchange } from "src/interfaces/curve/ICurveExchange.sol";
 import { IChainlinkOracle } from "src/interfaces/chainlink/IChainlinkOracle.sol";
+import { Bytes } from "@openzeppelin/contracts/utils/Bytes.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IERC3156FlashLender } from "@openzeppelin/contracts/interfaces/IERC3156FlashLender.sol";
 import { Upgrades } from "@openzeppelin/foundry-upgrades/Upgrades.sol";
@@ -147,10 +148,10 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     // Size selection
 
-    function test_Checker_QuotesAllNineDefaultsAndSelectsTheBest() public {
+    function test_Checker_QuotesAllDefaultsAndSelectsTheBest() public {
         address pair = _mockMarket(1)[0];
         _configure(_configNoGasCap(1e18));
-        uint128[9] memory sizes = [uint128(5000e18), 7500e18, 12_500e18, 20_000e18, 30_000e18, 50_000e18, 80_000e18, 160_000e18, 320_000e18];
+        uint128[8] memory sizes = [uint128(7500e18), 12_500e18, 17_500e18, 30_000e18, 40_000e18, 60_000e18, 120_000e18, 240_000e18];
         for (uint256 i = 0; i < sizes.length; i++) {
             vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (sizes[i])), 1);
         }
@@ -159,7 +160,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertTrue(ready);
         assertTrue(state == IKeeper.KeeperState.Ready);
         assertFalse(incomplete);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 1e18, cap, 0)));
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, cap, 0)));
         assertApproxEqAbs(profit, 685.71e18, 0.01e18);
     }
 
@@ -239,14 +240,14 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.expectCall(handler, abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, pairs[0]), 0);
         bytes memory failing = abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, pairs[1]);
         vm.mockCallRevert(handler, failing, "");
-        vm.expectCall(handler, failing, 9);
+        vm.expectCall(handler, failing, 8);
         _configure(_configNoGasCap(1e18));
 
         (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state, bool incomplete,) = operator.checker();
         assertTrue(ready);
         assertTrue(state == IKeeper.KeeperState.Ready);
         assertTrue(incomplete);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pairs[2], ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 1e18, cap, 0)));
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pairs[2], ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, cap, 0)));
     }
 
     function test_CheckerForSizes_RetriesTheSamePairAfterAFailedPreview() public {
@@ -300,16 +301,16 @@ contract RedemptionOperatorCheckerTest is Setup {
         // Make the crvUSD to frxUSD route win on the fork.
         _configure(_configNoGasCap(1e15));
         bytes memory swap = abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
-        vm.mockCall(operator.crvUsdFrxUsdPool(), swap, abi.encode(6000e18));
-        (address pair,,,,,) = operator.isProfitable(5000e18);
-        assertNotEq(pair, address(0));
+        vm.mockCall(operator.crvUsdFrxUsdPool(), swap, abi.encode(9000e18));
 
-        // Both other routes must still be quoted.
-        vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (5000e18)));
-        vm.expectCall(operator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewDeposit, (5000e6)));
-        (bool ready, bytes memory payload, uint256 cap,,,) = operator.checker();
+        // Both other routes must still be quoted at the same notional.
+        vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (7500e18)));
+        vm.expectCall(operator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewDeposit, (7500e6)));
+        (bool ready, bytes memory payload,,,,) = operator.checker();
         assertTrue(ready);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_FRXUSD, 5000e18, 1e15, cap, 0)));
+        (, uint8 route, uint256 amount,,,) = abi.decode(Bytes.slice(payload, 4), (address, uint8, uint256, uint256, uint256, uint256));
+        assertEq(route, ROUTE_CRVUSD_TO_FRXUSD);
+        assertEq(amount, 7500e18);
     }
 
     // Profit and gas policy
@@ -317,13 +318,11 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_Checker_ReportsProfitBelowMinimum() public {
         _mockMarket(1);
         _configure(_config(690e18));
-        (, uint256 best,,,,) = operator.isProfitable(80_000e18);
         (bool ready, bytes memory payload,, IKeeper.KeeperState state,, uint256 profit) = operator.checker();
         assertFalse(ready);
         assertEq(payload.length, 0);
         assertTrue(state == IKeeper.KeeperState.BelowMinProfit);
-        assertGt(profit, 0);
-        assertEq(profit, best);
+        assertApproxEqAbs(profit, 685.71e18, 0.01e18);
     }
 
     function test_Checker_GasCapFromExpectedProfit() public {
@@ -336,7 +335,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         // The gas budget is also the minimum realized profit when it exceeds the floor.
         uint256 budget = profit / 2;
         assertEq(cap, budget * 1e8 / 2000e8 / 1_600_000);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, budget, cap, 0)));
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, budget, cap, 0)));
 
         vm.txGasPrice(cap);
         (ready,,,,,) = operator.checker();
@@ -356,7 +355,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         _configure(_config(600e18));
         _mockEthUsd(2000e8, block.timestamp);
         (, bytes memory payload, uint256 cap,,,) = operator.checker();
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 600e18, cap, 0)));
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 600e18, cap, 0)));
     }
 
     function test_Checker_RequiresGasPriceAndFreshFeedOnlyWhenCapped() public {
@@ -428,15 +427,18 @@ contract RedemptionOperatorCheckerTest is Setup {
         operator.execute(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, type(uint256).max, 0);
     }
 
-    function test_Execute_LegacyExecutionAdvancesSequence() public {
+    function test_Execute_CustomQuoteInvalidatesDefaultQuote() public {
         _configure(_config(1e15));
         (bool ready, bytes memory payload,,,,) = operator.checker();
         assertTrue(ready);
-        (address pair,,, uint8 route,, uint256 amount) = operator.isProfitable(5000e18);
-        assertNotEq(pair, address(0));
+        uint128[] memory sizes = new uint128[](1);
+        sizes[0] = 5000e18;
+        (bool customReady, bytes memory customPayload,,,,) = operator.checkerForSizes(sizes);
+        assertTrue(customReady);
 
         vm.prank(bot);
-        operator.executeRedemption(pair, route, amount, 0, 1, type(uint256).max);
+        (bool customSuccess,) = address(operator).call(customPayload);
+        assertTrue(customSuccess);
         assertEq(operator.executionCount(), 1);
 
         vm.prank(bot);
@@ -447,7 +449,7 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     // Fork comparisons and read budgets
 
-    function test_CheckerForSizes_MatchesTheLegacyGridOnFork() public {
+    function test_CheckerForSizes_MatchesBestSingleSizeOnFork() public {
         _configure(_config(1e15));
         uint128[] memory sizes = new uint128[](16);
         for (uint128 i = 0; i < sizes.length; i++) {
@@ -459,8 +461,10 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertTrue(ready);
 
         uint256 best;
+        uint128[] memory single = new uint128[](1);
         for (uint256 i = 0; i < sizes.length; i++) {
-            (, uint256 quoted,,,,) = operator.isProfitable(sizes[i]);
+            single[0] = sizes[i];
+            (,,,,, uint256 quoted) = operator.checkerForSizes(single);
             if (quoted > best) best = quoted;
         }
         assertGt(best, 0);

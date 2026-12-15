@@ -48,17 +48,20 @@ forge script script/actions/DeployRouterSwappers.s.sol:DeployRouterSwappers \
 
 ## Redemption keeper
 
-After the upgrade, use the same mainnet proxy for quotes and execution. Run `forge build` for the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol). Anyone can read quotes. Check `operator.approvedCallers(signerAddress)` once at startup.
+This upgrade removes `isProfitable` and `executeRedemption`. Switch bots at the proxy upgrade. Build the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol) with `forge build`. Anyone can quote. Check `operator.approvedCallers(signerAddress)` once at startup.
 
-Call `checker()` once per block. In this ethers v5 example, `gasPrice` is the expected effective price in wei, including `tip`.
+Call `checker()` once per block and send its payload unchanged to the same mainnet proxy. In ethers v5, pass the expected effective `gasPrice` in wei, including your `tip`.
 
 ```js
 const { Contract } = require("ethers")
 const { abi } = require("./out/IRedemptionOperatorKeeper.sol/IRedemptionOperatorKeeper.json")
 const operator = new Contract("0x3F7C15d053Ab332D194D0040815E466d34387E40", abi, provider)
 
+const failures = { 1: "NotConfigured", 3: "SearchFailed", 5: "EthPriceUnavailable", 6: "GasPriceNotSet" }
+
 const quote = await operator.checker({ gasPrice })
-console.log(quote.state, quote.incomplete, quote.expectedProfit.toString())
+if (failures[quote.state]) throw new Error(failures[quote.state])
+if (quote.incomplete) console.warn("Some redemption previews failed")
 if (quote.canExec) {
     await signer.sendTransaction({
         to: operator.address,
@@ -69,12 +72,13 @@ if (quote.canExec) {
 }
 ```
 
-- Send the payload unchanged. `maxGasPrice` is the fee ceiling. Estimate gas only for execution and refresh stale quotes.
-- `incomplete` means at least one preview reverted. Healthy quotes remain usable. Alert on failed reads, `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6).
-- `checker()` uses the current 1–9 sizes in `(await operator.keeperConfig()).sizes`. Bots pick up manager changes automatically. Use `operator.checkerForSizes(sizes, { gasPrice })` for 1–16 custom amounts. All sizes use 18 decimals, including USDC-funded routes.
-- If your provider limits reads, split the sizes across calls with the same `blockTag` and `gasPrice`. Compare `expectedProfit` (crvUSD before gas, 18 decimals) across ready quotes and send only the best one. A successful execution invalidates the rest.
+- Alert on errors. `incomplete` means some previews failed. A ready quote is still usable.
+- Keep `maxFeePerGas` at or below `quote.maxGasPrice`. Estimate gas only for execution. Refresh stale quotes.
+- `expectedProfit` is an estimate. Read `profit` from the receipt's `RedemptionExecuted` event for the actual transfer. Both are crvUSD before gas, with 18 decimals.
+- `checker()` follows the manager's 1–9 sizes in `(await operator.keeperConfig()).sizes`. To override them for one call, use `operator.checkerForSizes(sizes, { gasPrice })` with 1–16 nonzero amounts, each scaled by `1e18` even for USDC routes.
+- For smaller RPC limits, split the grid at the same `blockTag` and `gasPrice`. Send only the ready quote with the highest `expectedProfit`. One successful execution invalidates the others.
 
-Before changing the default sizes, simulate the new policy at the target RPC gas limit. Even grids of the same length can have different costs.
+Test any new default grid against the target RPC gas limit before calling `setKeeperConfig`.
 
 ## Security
 
