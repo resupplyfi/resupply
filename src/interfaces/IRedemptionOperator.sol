@@ -9,6 +9,7 @@ interface IRedemptionOperator is IRedemptionOperatorKeeper {
     function revokeAllApprovals() external;
     function setManager(address manager) external;
     function setApprovedCaller(address caller, bool status) external;
+    function setKeeperConfig(KeeperConfig calldata config) external;
     function sweep(address token, address to, uint256 amount) external;
     function approveRH() external;
 

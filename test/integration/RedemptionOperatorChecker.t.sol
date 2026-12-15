@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import { Setup } from "test/integration/Setup.sol";
+import { RedemptionOperator } from "src/dao/operators/RedemptionOperator.sol";
+import { IRedemptionOperator } from "src/interfaces/IRedemptionOperator.sol";
+import { IRedemptionOperatorKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
+import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
+import { IResupplyRegistry } from "src/interfaces/IResupplyRegistry.sol";
+import { IRedemptionHandler } from "src/interfaces/IRedemptionHandler.sol";
+import { IERC4626 } from "src/interfaces/IERC4626.sol";
+import { ICurveExchange } from "src/interfaces/curve/ICurveExchange.sol";
+import { IFrxUsd } from "src/interfaces/frax/IFrxUsd.sol";
+import { IChainlinkOracle } from "src/interfaces/chainlink/IChainlinkOracle.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { IERC3156FlashLender } from "@openzeppelin/contracts/interfaces/IERC3156FlashLender.sol";
+import { Upgrades } from "@openzeppelin/foundry-upgrades/Upgrades.sol";
+import { Options } from "@openzeppelin/foundry-upgrades/Options.sol";
+import { Protocol, Mainnet } from "src/Constants.sol";
+import { RedemptionPairMock, RedemptionVaultMock } from "test/integration/RedemptionOperator.t.sol";
+
+/// @dev reUSD out = 1.02 * dx - dx^2 / depth, so route 1 profit peaks at dx = depth / 100.
+contract ConcaveReusdPoolMock {
+    uint256 public immutable depth;
+
+    constructor(uint256 _depth) {
+        depth = _depth;
+    }
+
+    function get_dy(int128, int128, uint256 dx) external view returns (uint256) {
+        uint256 gross = dx * 102 / 100;
+        uint256 loss = dx * dx / depth;
+        return gross > loss ? gross - loss : 0;
+    }
+}
+
+contract IdentityVaultMock {
+    function previewDeposit(uint256 assets) external pure returns (uint256) {
+        return assets;
+    }
+}
+
+/// @dev Pays one underlying per reUSD, and reverts for pairs marked as failing.
+contract SearchHandlerMock {
+    mapping(address => bool) public failing;
+
+    function setFailing(address pair) external {
+        failing[pair] = true;
+    }
+
+    function previewRedeem(address pair, uint256 amount) external view returns (uint256, uint256, uint256) {
+        require(!failing[pair], "preview failed");
+        return (amount, amount, 0);
+    }
+}
+
+contract EmptyPairMock is RedemptionPairMock {
+    constructor(address _underlying, address _collateral) RedemptionPairMock(_underlying, _collateral) {}
+
+    function totalBorrow() external pure override returns (uint128, uint128) {
+        return (0, 0);
+    }
+}
+
+contract RedemptionOperatorCheckerTest is Setup {
+    uint256 internal constant FORK_BLOCK = 25_726_592;
+    uint8 internal constant ROUTE_CRVUSD_TO_CRVUSD = 1;
+    uint8 internal constant ROUTE_CRVUSD_TO_FRXUSD = 2;
+    uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
+    // Peak profit of the synthetic pool is 700 crvUSD at 70,000 crvUSD.
+    uint256 internal constant SYNTHETIC_DEPTH = 7_000_000e18;
+
+    RedemptionOperator public operator;
+    IRedemptionOperator public keeper;
+    address public bot = address(0xB0B);
+
+    event KeeperConfigSet(uint256 minNotional, uint256 maxNotional, uint256 minProfit, uint256 executionGas, uint256 maxGasShareBps);
+    event RedemptionExecuted(address indexed caller, address indexed pair, uint8 indexed routeId, address loanAsset, uint256 loanAmount, uint256 reusdAmount, uint256 profit);
+
+    function setUp() public override {
+        super.setUp();
+        vm.createSelectFork(vm.envString("MAINNET_URL"), FORK_BLOCK);
+
+        address[] memory callers = new address[](1);
+        callers[0] = bot;
+        Options memory options;
+        options.unsafeSkipAllChecks = true;
+        address proxy = Upgrades.deployUUPSProxy("RedemptionOperator.sol:RedemptionOperator", abi.encodeCall(RedemptionOperator.initialize, (Protocol.DEPLOYER, callers)), options);
+        operator = RedemptionOperator(proxy);
+        keeper = IRedemptionOperator(proxy);
+
+        vm.prank(address(core));
+        registry.setAddress("REDEMPTION_OPERATOR", proxy);
+        vm.fee(0);
+        vm.txGasPrice(0);
+    }
+
+    // Configuration
+
+    function test_SetKeeperConfig_StoresConfigAndEmits() public {
+        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(1e18);
+        vm.expectEmit(address(operator));
+        emit KeeperConfigSet(config.minNotional, config.maxNotional, config.minProfit, config.executionGas, config.maxGasShareBps);
+        vm.prank(Protocol.DEPLOYER);
+        keeper.setKeeperConfig(config);
+        assertEq(abi.encode(keeper.keeperConfig()), abi.encode(config));
+
+        // Core, as owner, can also set it.
+        config.minProfit = 2e18;
+        vm.prank(address(core));
+        keeper.setKeeperConfig(config);
+        assertEq(keeper.keeperConfig().minProfit, 2e18);
+    }
+
+    function test_SetKeeperConfig_Restricted() public {
+        vm.prank(bot);
+        vm.expectRevert("!authorized");
+        keeper.setKeeperConfig(_config(1e18));
+    }
+
+    function test_SetKeeperConfig_Validates() public {
+        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(1e18);
+        vm.startPrank(Protocol.DEPLOYER);
+
+        config.minNotional = 0;
+        vm.expectRevert("invalid notional range");
+        keeper.setKeeperConfig(config);
+
+        config = _config(1e18);
+        config.maxNotional = config.minNotional - 1;
+        vm.expectRevert("invalid notional range");
+        keeper.setKeeperConfig(config);
+
+        config = _config(1e18);
+        config.maxNotional = config.minNotional * 256 + 1;
+        vm.expectRevert("notional range too wide");
+        keeper.setKeeperConfig(config);
+
+        config = _config(0);
+        vm.expectRevert("invalid min profit");
+        keeper.setKeeperConfig(config);
+
+        config = _config(1e18);
+        config.maxGasShareBps = 10_001;
+        vm.expectRevert("invalid gas share");
+        keeper.setKeeperConfig(config);
+
+        config = _config(1e18);
+        config.executionGas = 0;
+        vm.expectRevert("invalid execution gas");
+        keeper.setKeeperConfig(config);
+
+        // Without a gas cap, execution gas is not needed.
+        config.maxGasShareBps = 0;
+        keeper.setKeeperConfig(config);
+        vm.stopPrank();
+    }
+
+    function test_Checker_NotConfigured() public view {
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+        (bool canExec, bytes memory payload, uint256 maxGasPrice) = keeper.checker();
+        assertFalse(canExec);
+        assertEq(payload.length, 0);
+        assertEq(maxGasPrice, 0);
+    }
+
+    // Size search
+
+    function test_Search_DoublesThenRefinesAroundPeak() public {
+        address pair = _syntheticLane(SYNTHETIC_DEPTH);
+        _configure(_configNoGasCap(1e18));
+        // Profit falls from 80,000 to 160,000, so the search never reaches 320,000.
+        vm.expectCall(operator.reusdScrvPool(), abi.encodeCall(ICurveExchange.get_dy, (operator.scrvIndex(), operator.reusdIndexScrv(), 320_000e18)), 0);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
+        assertEq(current.pair, pair);
+        assertEq(current.routeId, ROUTE_CRVUSD_TO_CRVUSD);
+        assertEq(current.loanAsset, operator.crvUsd());
+        // Sizes 5k to 160k, then 60k and 120k, which do not beat 80k, then 70k and 100k.
+        assertEq(current.quotes, 10);
+        assertEq(current.loanAmount, 70_000e18);
+        assertEq(current.expectedProfit, 700e18);
+    }
+
+    function test_Search_StopsWhenSmallestSizeIsUnprofitable() public {
+        // At 5,000 crvUSD the pool returns 4,850 reUSD.
+        _syntheticLane(1e23);
+        _configure(_configNoGasCap(1e18));
+        vm.expectCall(operator.reusdScrvPool(), abi.encodeCall(ICurveExchange.get_dy, (operator.scrvIndex(), operator.reusdIndexScrv(), 10_000e18)), 0);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
+        assertEq(current.quotes, 1);
+        assertEq(current.pairs, 1);
+        assertEq(current.previews, 1);
+        assertEq(current.previewsUsable, 1);
+        (bool canExec,,) = keeper.checker();
+        assertFalse(canExec);
+    }
+
+    function test_Search_StopsAtMaxNotional() public {
+        _syntheticLane(SYNTHETIC_DEPTH * 100);
+        IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
+        config.maxNotional = 30_000e18;
+        _configure(config);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        // 5k, 10k, 20k, 30k, then 25k and 27.5k below the best.
+        assertEq(current.quotes, 6);
+        assertEq(current.loanAmount, 30_000e18);
+    }
+
+    function test_Search_SkipsPairsWithoutDebtAndPrunesFailedPairs() public {
+        SearchHandlerMock handler = new SearchHandlerMock();
+        RedemptionVaultMock vault = new RedemptionVaultMock();
+        address empty = address(new EmptyPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
+        address failing = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
+        address healthy = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
+        handler.setFailing(failing);
+        _syntheticFunding(SYNTHETIC_DEPTH, address(handler), _pairs(empty, failing, healthy));
+        _configure(_configNoGasCap(1e18));
+
+        vm.expectCall(address(handler), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, empty), 0);
+        vm.expectCall(address(handler), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, failing), 1);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(current.pair, healthy);
+        assertEq(current.pairs, 2);
+        assertEq(current.previewsReverted, 1);
+        assertEq(current.previews, current.quotes + 1);
+        assertEq(current.previewsUsable, current.quotes);
+    }
+
+    function test_Search_AllPreviewsFailingIsVisible() public {
+        SearchHandlerMock handler = new SearchHandlerMock();
+        address pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
+        handler.setFailing(pair);
+        _syntheticFunding(SYNTHETIC_DEPTH, address(handler), _pairs(pair));
+        _configure(_configNoGasCap(1e18));
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
+        assertEq(current.previews, 1);
+        assertEq(current.previewsReverted, 1);
+        assertEq(current.previewsUsable, 0);
+    }
+
+    function test_Search_FrxUsdLaneSkipsCrvUsdLoanWhenUsdcRouteIsAvailable() public {
+        // Real frxUSD pairs and pools, with the crvUSD lane removed.
+        _onlyFrxUsdPairs();
+        _configure(_configNoGasCap(1e15));
+        vm.expectCall(operator.crvUsdFrxUsdPool(), _crvUsdToFrxUsdQuote(), 0);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertGt(current.quotes, 0);
+        assertGt(current.previews, 0);
+        if (current.pair != address(0)) assertEq(current.routeId, ROUTE_USDC_TO_FRXUSD);
+    }
+
+    function test_Search_FrxUsdLaneFallsBackToCrvUsdLoan() public {
+        _onlyFrxUsdPairs();
+        _configure(_configNoGasCap(1e15));
+        deal(operator.usdc(), operator.morpho(), 0);
+        vm.expectCall(operator.crvUsdFrxUsdPool(), _crvUsdToFrxUsdQuote());
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertGt(current.quotes, 0);
+        if (current.pair != address(0)) assertEq(current.routeId, ROUTE_CRVUSD_TO_FRXUSD);
+    }
+
+    function test_Search_MatchesLegacyGridOnFork() public {
+        _configure(_configNoGasCap(1e15));
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+
+        uint256 gridBest;
+        for (uint256 size = 5000; size <= 80_000; size += 5000) {
+            (, uint256 profit,,,,) = keeper.isProfitable(size * 1e18);
+            if (profit > gridBest) gridBest = profit;
+        }
+        assertGt(gridBest, 0, "fork block has an opportunity");
+        assertGe(current.expectedProfit, gridBest * 95 / 100, "search within 5% of the legacy grid");
+
+        // The chosen quote reproduces exactly through the legacy single-size path.
+        uint256 notional = current.routeId == ROUTE_USDC_TO_FRXUSD ? current.loanAmount * 1e12 : current.loanAmount;
+        (address pair, uint256 expectedProfit, uint256 redeemAmount, uint8 routeId,,) = keeper.isProfitable(notional);
+        if (routeId == current.routeId) {
+            assertEq(pair, current.pair);
+            assertEq(expectedProfit, current.expectedProfit);
+            assertEq(redeemAmount, current.redeemAmount);
+        }
+    }
+
+    // Policy
+
+    function test_Status_BelowMinProfit() public {
+        _syntheticLane(SYNTHETIC_DEPTH);
+        _configure(_configNoGasCap(1_000_000e18));
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
+        assertGt(current.expectedProfit, 0);
+        (bool canExec,,) = keeper.checker();
+        assertFalse(canExec);
+    }
+
+    function test_Status_GasCapFromExpectedProfit() public {
+        _syntheticLane(SYNTHETIC_DEPTH);
+        _configure(_config(1e18));
+        _mockEthUsd(2000e8, block.timestamp);
+
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        // Half the expected profit, in ETH at $2,000, spread over 1.5M gas.
+        uint256 gasBudget = current.expectedProfit / 2;
+        assertEq(current.minProfit, gasBudget, "realized profit must cover the gas budget");
+        assertEq(current.maxGasPrice, gasBudget * 1e8 / 2000e8 / 1_500_000);
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
+
+        vm.fee(current.maxGasPrice + 1);
+        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceTooHigh));
+        (bool canExec,, uint256 maxGasPrice) = keeper.checker();
+        assertFalse(canExec);
+        assertEq(maxGasPrice, current.maxGasPrice);
+    }
+
+    function test_Status_MinProfitFloorWhenGasBudgetIsSmall() public {
+        _syntheticLane(SYNTHETIC_DEPTH);
+        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(600e18);
+        config.maxGasShareBps = 100;
+        _configure(config);
+        _mockEthUsd(2000e8, block.timestamp);
+        assertEq(keeper.status().minProfit, 600e18);
+    }
+
+    function test_Status_GasPriceUnavailable() public {
+        _syntheticLane(SYNTHETIC_DEPTH);
+        _configure(_config(1e18));
+
+        _mockEthUsd(2000e8, block.timestamp - 1 days - 1);
+        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceUnavailable));
+
+        _mockEthUsd(0, block.timestamp);
+        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceUnavailable));
+
+        vm.mockCallRevert(operator.ethUsdFeed(), abi.encodeCall(IChainlinkOracle.latestRoundData, ()), "");
+        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceUnavailable));
+
+        // Disabling the cap removes the dependency on the feed.
+        _configure(_configNoGasCap(1e18));
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
+        assertEq(current.maxGasPrice, type(uint256).max);
+        assertEq(current.minProfit, 1e18);
+    }
+
+    // Execution
+
+    function test_Checker_PayloadExecutesOnFork() public {
+        _configure(_config(1e15));
+        uint256 gasPrice = keeper.status().maxGasPrice / 2;
+        vm.fee(gasPrice);
+
+        (bool canExec, bytes memory payload, uint256 maxGasPrice) = keeper.checker();
+        assertTrue(canExec, "fork block has an opportunity");
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (current.pair, current.routeId, current.loanAmount, current.minProfit, maxGasPrice, 0)));
+
+        uint256 treasuryBefore = IERC20(operator.crvUsd()).balanceOf(operator.treasury());
+        vm.txGasPrice(gasPrice);
+        vm.expectEmit(true, true, true, false, address(operator));
+        emit RedemptionExecuted(bot, current.pair, current.routeId, current.loanAsset, current.loanAmount, current.redeemAmount, 0);
+        vm.prank(bot);
+        (bool success, bytes memory result) = address(operator).call(payload);
+        assertTrue(success, "payload executes");
+
+        uint256 profit = abi.decode(result, (uint256));
+        assertEq(IERC20(operator.crvUsd()).balanceOf(operator.treasury()) - treasuryBefore, profit, "returned profit matches transfer");
+        assertGe(profit, current.minProfit);
+        assertApproxEqRel(profit, current.expectedProfit, 0.01e18);
+        assertEq(keeper.executionCount(), 1);
+
+        // A second keeper sending the same payload fails before borrowing.
+        vm.prank(bot);
+        uint256 gasBefore = gasleft();
+        (success, result) = address(operator).call(payload);
+        assertFalse(success);
+        assertEq(result, abi.encodeWithSignature("Error(string)", "stale quote"));
+        assertLt(gasBefore - gasleft(), 50_000, "stale payload fails cheaply");
+    }
+
+    function test_Execute_RejectsGasPriceAboveQuote() public {
+        _configure(_config(1e15));
+        (bool canExec, bytes memory payload, uint256 maxGasPrice) = keeper.checker();
+        assertTrue(canExec);
+
+        vm.txGasPrice(maxGasPrice + 1);
+        vm.prank(bot);
+        (bool success, bytes memory result) = address(operator).call(payload);
+        assertFalse(success);
+        assertEq(result, abi.encodeWithSignature("Error(string)", "gas price too high"));
+    }
+
+    function test_Execute_Restricted() public {
+        vm.expectRevert("caller !approved");
+        keeper.execute(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, type(uint256).max, 0);
+    }
+
+    function test_Execute_LegacyExecutionAdvancesSequence() public {
+        _configure(_config(1e15));
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(current.sequence, 0);
+        assertTrue(current.pair != address(0));
+
+        vm.prank(bot);
+        keeper.executeRedemption(current.pair, current.routeId, current.loanAmount, 0, 1, type(uint256).max);
+        assertEq(keeper.executionCount(), 1);
+        assertEq(keeper.status().sequence, 1);
+
+        vm.prank(bot);
+        vm.expectRevert("stale quote");
+        keeper.execute(current.pair, current.routeId, current.loanAmount, 1, type(uint256).max, 0);
+    }
+
+    function test_Checker_GasOnFork() public {
+        _configure(_config(1e15));
+        uint256 gasBefore = gasleft();
+        keeper.checker();
+        uint256 used = gasBefore - gasleft();
+        emit log_named_uint("checker gas", used);
+        assertLt(used, 30_000_000, "fits well under common eth_call gas caps");
+    }
+
+    // Helpers
+
+    function _config(uint256 minProfit) internal pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
+        return IRedemptionOperatorKeeper.KeeperConfig({ minNotional: 5000e18, maxNotional: 320_000e18, minProfit: uint128(minProfit), executionGas: 1_500_000, maxGasShareBps: 5000 });
+    }
+
+    function _configNoGasCap(uint256 minProfit) internal pure returns (IRedemptionOperatorKeeper.KeeperConfig memory config) {
+        config = _config(minProfit);
+        config.maxGasShareBps = 0;
+    }
+
+    function _configure(IRedemptionOperatorKeeper.KeeperConfig memory config) internal {
+        vm.prank(Protocol.DEPLOYER);
+        keeper.setKeeperConfig(config);
+    }
+
+    function _mockEthUsd(int256 answer, uint256 updatedAt) internal {
+        vm.mockCall(operator.ethUsdFeed(), abi.encodeCall(IChainlinkOracle.latestRoundData, ()), abi.encode(uint80(1), answer, updatedAt, updatedAt, uint80(1)));
+    }
+
+    function _pairs(address a) internal pure returns (address[] memory pairs) {
+        pairs = new address[](1);
+        pairs[0] = a;
+    }
+
+    function _pairs(address a, address b, address c) internal pure returns (address[] memory pairs) {
+        pairs = new address[](3);
+        pairs[0] = a;
+        pairs[1] = b;
+        pairs[2] = c;
+    }
+
+    /// @dev One crvUSD pair with a synthetic route 1 profit curve and the frxUSD lane disabled.
+    function _syntheticLane(uint256 depth) internal returns (address pair) {
+        pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
+        _syntheticFunding(depth, address(new SearchHandlerMock()), _pairs(pair));
+    }
+
+    function _syntheticFunding(uint256 depth, address handler, address[] memory pairs) internal {
+        vm.etch(operator.sCrvUsd(), address(new IdentityVaultMock()).code);
+        vm.etch(operator.reusdScrvPool(), address(new ConcaveReusdPoolMock(depth)).code);
+        vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.flashFee.selector), abi.encode(0));
+        vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.maxFlashLoan.selector), abi.encode(type(uint256).max));
+        vm.mockCall(operator.frxUsd(), abi.encodeCall(IFrxUsd.isPaused, ()), abi.encode(true));
+        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.redemptionHandler.selector), abi.encode(handler));
+        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
+    }
+
+    function _crvUsdToFrxUsdQuote() internal view returns (bytes memory) {
+        return abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
+    }
+
+    function _onlyFrxUsdPairs() internal {
+        address[] memory all = registry.getAllPairAddresses();
+        uint256 count;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (IResupplyPair(all[i]).underlying() == Mainnet.FRXUSD_ERC20) all[count++] = all[i];
+        }
+        assembly {
+            mstore(all, count)
+        }
+        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(all));
+    }
+}

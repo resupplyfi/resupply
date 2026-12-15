@@ -50,6 +50,10 @@ contract RedemptionPairMock {
     function totalCollateral() external pure returns (uint256) {
         return type(uint256).max;
     }
+
+    function totalBorrow() external pure virtual returns (uint128 amount, uint128 shares) {
+        return (1_000_000e18, 1_000_000e18);
+    }
 }
 
 contract RedemptionHandlerMock {
