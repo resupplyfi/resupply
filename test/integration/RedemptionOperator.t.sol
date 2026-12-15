@@ -473,7 +473,7 @@ contract RedemptionOperatorTest is Setup {
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.redemptionHandler.selector), abi.encode(address(handler)));
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
         vm.mockCall(address(belowMinimumPair), abi.encodeWithSelector(IResupplyPair.minimumRedemption.selector), abi.encode(redeemAmount + 1));
-        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(belowMinimumPair), redeemAmount)), abi.encodeWithSignature("Error(string)", "preview should not be called"));
+        vm.expectCall(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(belowMinimumPair), redeemAmount)), 0);
         _mockOnlyCrvUsdToCrvUsdFunding(notionalWad, redeemAmount);
 
         KeeperQuote memory quote = _quote(notionalWad);
@@ -508,7 +508,7 @@ contract RedemptionOperatorTest is Setup {
         assertEq(quote.expectedProfit, 1000e18);
     }
 
-    function test_IsProfitable_ZeroSettlementDisablesOnlyUsdcRoute() public {
+    function _mockFrxUsdRoutes(uint256 frxUsdForRepayment) internal returns (RedemptionPairMock pair, RedemptionHandlerMock handler) {
         uint256 notionalWad = 10_000e18;
         uint256 usdcLoanAmount = 10_000e6;
         uint256 crvRedeemAmount = 10_000e18;
@@ -517,8 +517,8 @@ contract RedemptionOperatorTest is Setup {
         uint256 crvUsdProceeds = 11_500e18;
 
         RedemptionVaultMock vault = new RedemptionVaultMock();
-        RedemptionPairMock pair = new RedemptionPairMock(Mainnet.FRXUSD_ERC20, address(vault));
-        RedemptionHandlerMock handler = new RedemptionHandlerMock(address(stablecoin), Mainnet.FRXUSD_ERC20);
+        pair = new RedemptionPairMock(Mainnet.FRXUSD_ERC20, address(vault));
+        handler = new RedemptionHandlerMock(address(stablecoin), Mainnet.FRXUSD_ERC20);
         address[] memory onlyPair = new address[](1);
         onlyPair[0] = address(pair);
 
@@ -537,16 +537,50 @@ contract RedemptionOperatorTest is Setup {
         vm.mockCall(redemptionOperator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewDeposit, (usdcLoanAmount)), abi.encode(usdcRedeemAmount));
         vm.mockCall(redemptionOperator.frxusdSfrxusdPool(), abi.encodeCall(ICurveExchange.get_dy, (redemptionOperator.frxusdIndexFraxPool(), redemptionOperator.sfrxusdIndexFraxPool(), usdcRedeemAmount)), abi.encode(usdcRedeemAmount));
         vm.mockCall(redemptionOperator.reusdSfrxPool(), abi.encodeCall(ICurveExchange.get_dy, (redemptionOperator.sfrxIndex(), redemptionOperator.reusdIndexSfrx(), usdcRedeemAmount)), abi.encode(usdcRedeemAmount));
-        vm.mockCall(redemptionOperator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewWithdraw, (usdcLoanAmount)), abi.encode(0));
-
-        KeeperQuote memory quote = _quote(notionalWad);
-        assertEq(quote.pair, address(pair));
-        assertEq(quote.routeId, ROUTE_CRVUSD_TO_FRXUSD);
-        assertEq(quote.expectedProfit, crvUsdProceeds - notionalWad);
-        assertEq(quote.redeemAmount, crvRedeemAmount);
+        vm.mockCall(redemptionOperator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewWithdraw, (usdcLoanAmount)), abi.encode(frxUsdForRepayment));
     }
 
-    function test_IsProfitable_UnexpectedHandlerFailureBubblesWithValidFallback() public {
+    function test_IsProfitable_ZeroSettlementDisablesOnlyUsdcRoute() public {
+        (RedemptionPairMock pair,) = _mockFrxUsdRoutes(0);
+        KeeperQuote memory quote = _quote(10_000e18);
+        assertEq(quote.pair, address(pair));
+        assertEq(quote.routeId, ROUTE_CRVUSD_TO_FRXUSD);
+        assertEq(quote.expectedProfit, 1500e18);
+        assertEq(quote.redeemAmount, 10_000e18);
+    }
+
+    function test_IsProfitable_FailedCrvPreviewKeepsUsdcOnSamePair() public {
+        (RedemptionPairMock pair, RedemptionHandlerMock handler) = _mockFrxUsdRoutes(10_000e18);
+
+        // Swap the 3,200 frxUSD left after repaying the USDC loan.
+        vm.mockCall(
+            redemptionOperator.crvUsdFrxUsdPool(),
+            abi.encodeCall(ICurveExchange.get_dy, (redemptionOperator.frxUsdIndexFrxPool(), redemptionOperator.crvUsdIndexFrxPool(), 3200e18)),
+            abi.encode(3100e18)
+        );
+        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(pair), 10_000e18)), bytes(""));
+
+        KeeperQuote memory quote = _quote(10_000e18);
+        assertEq(quote.pair, address(pair));
+        assertEq(quote.expectedProfit, 3100e18);
+        assertEq(quote.routeId, ROUTE_USDC_TO_FRXUSD);
+        assertEq(quote.redeemAmount, 12_000e18);
+        assertEq(quote.loanAmount, 10_000e6);
+    }
+
+    function test_IsProfitable_FailedUsdcPreviewKeepsCrvOnSamePair() public {
+        (RedemptionPairMock pair, RedemptionHandlerMock handler) = _mockFrxUsdRoutes(10_000e18);
+        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(pair), 12_000e18)), abi.encodeWithSignature("Error(string)", "preview failed"));
+
+        KeeperQuote memory quote = _quote(10_000e18);
+        assertEq(quote.pair, address(pair));
+        assertEq(quote.expectedProfit, 1500e18);
+        assertEq(quote.routeId, ROUTE_CRVUSD_TO_FRXUSD);
+        assertEq(quote.redeemAmount, 10_000e18);
+        assertEq(quote.loanAmount, 10_000e18);
+    }
+
+    function test_IsProfitable_FailedPreviewSkipsOnlyOnePair() public {
         uint256 notionalWad = 10_000e18;
         uint256 redeemAmount = 10_000e18;
         RedemptionVaultMock vault = new RedemptionVaultMock();
@@ -559,12 +593,22 @@ contract RedemptionOperatorTest is Setup {
 
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.redemptionHandler.selector), abi.encode(address(handler)));
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
-        bytes memory failure = abi.encodeWithSignature("Error(string)", "handler failure");
-        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(revertingPair), redeemAmount)), failure);
         _mockOnlyCrvUsdToCrvUsdFunding(notionalWad, redeemAmount);
+        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(revertingPair), redeemAmount)), bytes(""));
 
-        vm.expectRevert(failure);
-        keeper.isProfitable(notionalWad);
+        KeeperQuote memory quote = _quote(notionalWad);
+        assertEq(quote.pair, address(fallbackPair));
+        assertEq(quote.expectedProfit, 1000e18);
+        assertEq(quote.routeId, ROUTE_CRVUSD_TO_CRVUSD);
+
+        // A later failure must preserve the already selected quote.
+        pairs[0] = address(fallbackPair);
+        pairs[1] = address(revertingPair);
+        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
+        assertEq(abi.encode(_quote(notionalWad)), abi.encode(quote));
+
+        vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(fallbackPair), redeemAmount)), bytes(""));
+        _assertNoQuote(_quote(notionalWad));
     }
 
     function test_IsProfitable_UnexpectedPoolFailureBubblesWithValidAlternative() public {

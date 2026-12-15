@@ -183,7 +183,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         require(activeCallbackHash == bytes32(0), "callback not executed");
     }
 
-    /// @notice Finds the globally most profitable route and pair for a stablecoin notional.
+    /// @notice Returns the most profitable pair and route among successful previews.
     /// @dev Profit is crvUSD-denominated. Loan amount is returned in the loan asset's native units.
     function isProfitable(uint256 notionalWad) external view override returns (address bestPair, uint256 expectedProfit, uint256 redeemAmount, uint8 routeId, address loanAsset, uint256 loanAmount) {
         if (notionalWad == 0) return (address(0), 0, 0, ROUTE_NONE, address(0), 0);
@@ -273,8 +273,12 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     function _previewRedemption(address pair, address handler, FundingQuote memory funding, uint256 minimumRedemption) internal view returns (RedemptionQuote memory redemption) {
         if (!funding.available || funding.redeemAmount < minimumRedemption) return redemption;
 
-        (redemption.underlyingAmount, redemption.collateralShares,) = IRedemptionHandler(handler).previewRedeem(pair, funding.redeemAmount);
-        redemption.available = redemption.underlyingAmount != 0;
+        // Legacy vaults can revert on low liquidity. Skip only this pair and route.
+        try IRedemptionHandler(handler).previewRedeem(pair, funding.redeemAmount) returns (uint256 assets, uint256 shares, uint256) {
+            return RedemptionQuote({ available: assets != 0, underlyingAmount: assets, collateralShares: shares });
+        } catch {
+            return redemption;
+        }
     }
 
     function _score(BestQuote memory best, address pair, FundingQuote memory funding, uint256 underlyingAmount) internal view returns (BestQuote memory) {
