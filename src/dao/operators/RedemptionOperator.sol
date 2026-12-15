@@ -30,6 +30,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     uint256 internal constant USDC_WAD_SCALE = 1e12;
     uint256 internal constant BPS = 10_000;
+    uint256 internal constant MAX_DEFAULT_SIZES = 9;
     uint256 internal constant MAX_CUSTOM_SIZES = 16;
     uint256 internal constant ETH_USD_SCALE = 1e8;
     uint256 internal constant ETH_USD_MAX_AGE = 1 days;
@@ -118,7 +119,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     event CallerApproved(address indexed account, bool status);
     event ManagerSet(address indexed manager);
-    event KeeperConfigSet(uint256 minProfit, uint256 executionGas, uint256 maxGasShareBps);
+    event KeeperConfigSet(uint256 minProfit, uint256 executionGas, uint256 maxGasShareBps, uint128[] sizes);
     event RedemptionExecuted(address indexed caller, address indexed pair, uint8 indexed routeId, address loanAsset, uint256 loanAmount, uint256 reusdAmount, uint256 profit);
     event Swept(address indexed token, address indexed to, uint256 amount);
 
@@ -174,14 +175,15 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         emit CallerApproved(_caller, _status);
     }
 
-    /// @notice Set the profit and gas policy for both checker calls.
+    /// @notice Set the default grid and the profit and gas policy for both checker calls.
     function setKeeperConfig(KeeperConfig calldata config) external onlyOwnerOrManager {
+        _validateSizes(config.sizes, MAX_DEFAULT_SIZES);
         require(config.minProfit != 0, "invalid min profit");
         require(config.maxGasShareBps <= BPS, "invalid gas share");
         require(config.maxGasShareBps == 0 || config.executionGas != 0, "invalid execution gas");
 
         _keeperConfig = config;
-        emit KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps);
+        emit KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps, config.sizes);
     }
 
     function keeperConfig() external view override returns (KeeperConfig memory) {
@@ -237,30 +239,24 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     /// @inheritdoc IRedemptionOperatorKeeper
     function checker() external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
-        uint128[] memory sizes = new uint128[](9);
-        sizes[0] = 5000e18;
-        sizes[1] = 7500e18;
-        sizes[2] = 12_500e18;
-        sizes[3] = 20_000e18;
-        sizes[4] = 30_000e18;
-        sizes[5] = 50_000e18;
-        sizes[6] = 80_000e18;
-        sizes[7] = 160_000e18;
-        sizes[8] = 320_000e18;
-        return _checker(sizes);
+        return _checker(_keeperConfig.sizes);
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
     function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
-        require(sizes.length != 0 && sizes.length <= MAX_CUSTOM_SIZES, "invalid size count");
-        for (uint256 i = 0; i < sizes.length; i++) {
-            require(sizes[i] != 0, "invalid size");
-        }
+        _validateSizes(sizes, MAX_CUSTOM_SIZES);
         return _checker(sizes);
     }
 
+    function _validateSizes(uint128[] calldata sizes, uint256 maxSizes) internal pure {
+        require(sizes.length != 0 && sizes.length <= maxSizes, "invalid size count");
+        for (uint256 i = 0; i < sizes.length; i++) {
+            require(sizes[i] != 0, "invalid size");
+        }
+    }
+
     function _checker(uint128[] memory sizes) internal view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
-        KeeperConfig memory config = _keeperConfig;
+        KeeperConfig storage config = _keeperConfig;
         if (config.minProfit == 0) return (false, "", 0, KeeperState.NotConfigured, false, 0);
 
         Search memory search = _loadSearch();
@@ -291,7 +287,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
     }
 
-    function _gasPolicy(KeeperConfig memory config, uint256 gasBudget) internal view returns (KeeperState, uint256) {
+    function _gasPolicy(KeeperConfig storage config, uint256 gasBudget) internal view returns (KeeperState, uint256) {
         if (config.maxGasShareBps == 0) return (KeeperState.Ready, type(uint256).max);
         (bool priced, uint256 ethUsd) = _ethUsdPrice();
         if (!priced) return (KeeperState.EthPriceUnavailable, 0);

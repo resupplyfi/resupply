@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
 import { Upgrades } from "@openzeppelin/foundry-upgrades/Upgrades.sol";
-import { UpgradeRedemptionOperator } from "script/actions/UpgradeRedemptionOperator.s.sol";
+import { UpgradeRedemptionOperator, initialKeeperConfig } from "script/actions/UpgradeRedemptionOperator.s.sol";
 import { Protocol } from "src/Constants.sol";
 import { IRedemptionOperator } from "src/interfaces/IRedemptionOperator.sol";
 import { IRedemptionOperatorKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
@@ -28,7 +28,7 @@ contract UpgradeRedemptionOperatorTest is Test {
         assertEq(operator.manager(), manager);
         assertTrue(operator.approvedCallers(worker));
 
-        assertEq(abi.encode(operator.keeperConfig()), abi.encode(script.keeperConfig()));
+        assertEq(abi.encode(operator.keeperConfig()), abi.encode(initialKeeperConfig()));
         assertEq(operator.executionCount(), 0);
 
         // The legacy single-size reads must still succeed at the incident block.
@@ -47,5 +47,28 @@ contract UpgradeRedemptionOperatorTest is Test {
 
         vm.expectRevert("unexpected implementation");
         script.run();
+    }
+
+    function test_Checker_GasOnFork() public {
+        // CI runs this separately in the optimized production build.
+        vm.skip(keccak256(bytes(vm.envOr("FOUNDRY_PROFILE", string("")))) == keccak256("ci"), "requires optimized bytecode");
+        vm.createSelectFork(vm.envString("MAINNET_URL"), 25_838_236); // highest gas in the replay
+        address implementation = new UpgradeRedemptionOperator().run();
+        address proxy = Protocol.OPERATOR_REDEMPTION_PROXY;
+        vm.cool(proxy);
+        vm.cool(implementation);
+        vm.cool(Protocol.REGISTRY);
+        vm.txGasPrice(block.basefee + 100_000);
+
+        // Reserve intrinsic gas for the call and its four-byte selector.
+        bytes memory query = abi.encodeCall(IRedemptionOperatorKeeper.checker, ());
+        (bool success, bytes memory capped) = proxy.staticcall{ gas: 16_777_216 - 21_064 }(query);
+        assertTrue(success, "checker exceeded the read budget");
+        assertTrue(abi.decode(capped, (bool)), "expected a ready quote");
+
+        // A gas-starved preview must not silently change the quote or search diagnostics.
+        (bool fullSuccess, bytes memory full) = proxy.staticcall(query);
+        assertTrue(fullSuccess);
+        assertEq(capped, full);
     }
 }

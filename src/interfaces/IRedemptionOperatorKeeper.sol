@@ -29,19 +29,21 @@ interface IRedemptionOperatorKeeper {
         GasPriceTooHigh
     }
 
-    /// @notice Profit and gas policy shared by both checker calls.
+    /// @notice Default grid and common profit and gas policy.
     /// @param minProfit Least expected crvUSD profit worth acting on, and the least a transaction may realize.
     /// @param executionGas Gas units budgeted for one execution when pricing gas.
     /// @param maxGasShareBps Largest share of expected profit that gas may cost. Zero disables the gas cap.
+    /// @param sizes One to nine nonzero default notionals in 18-decimal units.
     struct KeeperConfig {
         uint128 minProfit;
         uint32 executionGas;
         uint16 maxGasShareBps;
+        uint128[] sizes;
     }
 
     function approvedCallers(address caller) external view returns (bool);
 
-    /// @notice Quote all routes at the nine default sizes.
+    /// @notice Quote all routes at the configured sizes.
     /// @return canExec True when the payload is ready to send.
     /// @return execPayload Call to send to this contract unchanged.
     /// @return maxGasPrice Highest effective gas price the payload accepts.

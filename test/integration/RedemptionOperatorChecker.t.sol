@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import { initialKeeperConfig } from "script/actions/UpgradeRedemptionOperator.s.sol";
 import { Setup } from "test/integration/Setup.sol";
 import { RedemptionOperator } from "src/dao/operators/RedemptionOperator.sol";
 import { IRedemptionOperatorKeeper as IKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
@@ -73,7 +74,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_SetKeeperConfig_StoresConfigAndEmits() public {
         IKeeper.KeeperConfig memory config = _config(1e18);
         vm.expectEmit(address(operator));
-        emit RedemptionOperator.KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps);
+        emit RedemptionOperator.KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps, config.sizes);
         vm.prank(Protocol.DEPLOYER);
         operator.setKeeperConfig(config);
         assertEq(abi.encode(operator.keeperConfig()), abi.encode(config));
@@ -111,6 +112,23 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.stopPrank();
     }
 
+    function test_SetKeeperConfig_ValidatesDefaultSizes() public {
+        IKeeper.KeeperConfig memory config = _config(1e18);
+        vm.startPrank(Protocol.DEPLOYER);
+        config.sizes = new uint128[](0);
+        vm.expectRevert("invalid size count");
+        operator.setKeeperConfig(config);
+
+        config.sizes = new uint128[](10);
+        vm.expectRevert("invalid size count");
+        operator.setKeeperConfig(config);
+
+        config.sizes = new uint128[](1);
+        vm.expectRevert("invalid size");
+        operator.setKeeperConfig(config);
+        vm.stopPrank();
+    }
+
     function test_Checker_RequiresConfiguredPolicy() public view {
         (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
         assertFalse(ready);
@@ -143,6 +161,24 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertFalse(incomplete);
         assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 1e18, cap, 0)));
         assertApproxEqAbs(profit, 685.71e18, 0.01e18);
+    }
+
+    function test_Checker_FollowsManagerGridUpdates() public {
+        _mockMarket(1);
+        IKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
+        _configure(config);
+        (,,,,, uint256 original) = operator.checker();
+
+        uint128[] memory oldSizes = config.sizes;
+        config.sizes = new uint128[](1);
+        config.sizes[0] = 70_000e18;
+        _configure(config);
+
+        (,,,,, uint256 updated) = operator.checker();
+        (,,,,, uint256 custom) = operator.checkerForSizes(oldSizes);
+        assertEq(updated, 700e18);
+        assertGt(updated, original);
+        assertEq(custom, original);
     }
 
     function test_CheckerForSizes_QuotesOnlySuppliedSizesWithoutChangingDefaults() public {
@@ -299,7 +335,7 @@ contract RedemptionOperatorCheckerTest is Setup {
 
         // The gas budget is also the minimum realized profit when it exceeds the floor.
         uint256 budget = profit / 2;
-        assertEq(cap, budget * 1e8 / 2000e8 / 1_500_000);
+        assertEq(cap, budget * 1e8 / 2000e8 / 1_600_000);
         assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, budget, cap, 0)));
 
         vm.txGasPrice(cap);
@@ -431,13 +467,6 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertEq(profit, best);
     }
 
-    function test_Checker_GasOnFork() public {
-        _configure(_config(1e15));
-        uint256 used = _checkerGas();
-        emit log_named_uint("checker gas", used);
-        assertLt(used, 20_000_000);
-    }
-
     function test_Checker_GasWithTwiceThePairs() public {
         address[] memory pairs = registry.getAllPairAddresses();
         address[] memory doubled = new address[](pairs.length * 2);
@@ -448,22 +477,17 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.mockCall(address(registry), abi.encodeCall(IResupplyRegistry.getAllPairAddresses, ()), abi.encode(doubled));
         _configure(_config(1e15));
 
-        uint256 used = _checkerGas();
-        emit log_named_uint("checker gas, twice the pairs", used);
-        // Reth and Geth cap `eth_call` at 50M gas by default.
-        assertLt(used, 50_000_000);
+        uint256 gasBefore = gasleft();
+        (bool ready,,,,,) = operator.checker{ gas: 50_000_000 }();
+        emit log_named_uint("checker gas, twice the pairs", gasBefore - gasleft());
+        assertTrue(ready);
     }
 
     // Helpers
 
-    function _checkerGas() internal view returns (uint256) {
-        uint256 gasBefore = gasleft();
-        operator.checker{ gas: 50_000_000 }();
-        return gasBefore - gasleft();
-    }
-
-    function _config(uint128 minProfit) internal pure returns (IKeeper.KeeperConfig memory) {
-        return IKeeper.KeeperConfig({ minProfit: minProfit, executionGas: 1_500_000, maxGasShareBps: 5000 });
+    function _config(uint128 minProfit) internal pure returns (IKeeper.KeeperConfig memory config) {
+        config = initialKeeperConfig();
+        config.minProfit = minProfit;
     }
 
     function _configNoGasCap(uint128 minProfit) internal pure returns (IKeeper.KeeperConfig memory config) {

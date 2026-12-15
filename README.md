@@ -71,8 +71,10 @@ if (quote.canExec) {
 
 - Send the payload unchanged. `maxGasPrice` is the fee ceiling. Estimate gas only for execution and refresh stale quotes.
 - `incomplete` means at least one preview reverted. Healthy quotes remain usable. Alert on failed reads, `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6).
-- The default sizes are 5,000, 7,500, 12,500, 20,000, 30,000, 50,000, 80,000, 160,000 and 320,000. Use `operator.checkerForSizes(sizes, { gasPrice })` for 1–16 custom amounts. All sizes use 18 decimals, including USDC-funded routes.
+- `checker()` uses the current 1–9 sizes in `(await operator.keeperConfig()).sizes`. Bots pick up manager changes automatically. Use `operator.checkerForSizes(sizes, { gasPrice })` for 1–16 custom amounts. All sizes use 18 decimals, including USDC-funded routes.
 - If your provider limits reads, split the sizes across calls with the same `blockTag` and `gasPrice`. Compare `expectedProfit` (crvUSD before gas, 18 decimals) across ready quotes and send only the best one. A successful execution invalidates the rest.
+
+Before changing the default sizes, simulate the new policy at the target RPC gas limit. Even grids of the same length can have different costs.
 
 ## Security
 
