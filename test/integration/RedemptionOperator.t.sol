@@ -105,7 +105,7 @@ contract RedemptionOperatorTest is Setup {
         uint8 routeId;
         uint256 loanAmount;
         uint256 expectedProfit;
-        bool incomplete;
+        bool incompleteSearch;
         bytes execPayload;
     }
 
@@ -137,7 +137,7 @@ contract RedemptionOperatorTest is Setup {
     // Isolate route selection from the keeper's profit and gas policy.
     function _configureQuotes(RedemptionOperator operator) internal {
         vm.prank(address(core));
-        operator.setKeeperConfig(IRedemptionOperatorKeeper.KeeperConfig({ minProfit: 1, sizes: _oneSize(10_000e18) }));
+        operator.setKeeperConfig(IRedemptionOperatorKeeper.KeeperConfig({ minProfit: 1, loanSizes: _oneSize(10_000e18) }));
     }
 
     function test_CrvUsdToCrvUsd_StakedCollateralRoundTrip() public {
@@ -533,7 +533,7 @@ contract RedemptionOperatorTest is Setup {
         vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(pair), 10_000e18)), bytes(""));
 
         KeeperQuote memory quote = _quote(10_000e18);
-        assertTrue(quote.incomplete);
+        assertTrue(quote.incompleteSearch);
         assertEq(quote.pair, address(pair));
         assertEq(quote.expectedProfit, 3100e18);
         assertEq(quote.routeId, ROUTE_USDC_TO_FRXUSD);
@@ -545,7 +545,7 @@ contract RedemptionOperatorTest is Setup {
         vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(pair), 12_000e18)), abi.encodeWithSignature("Error(string)", "preview failed"));
 
         KeeperQuote memory quote = _quote(10_000e18);
-        assertTrue(quote.incomplete);
+        assertTrue(quote.incompleteSearch);
         assertEq(quote.pair, address(pair));
         assertEq(quote.expectedProfit, 1500e18);
         assertEq(quote.routeId, ROUTE_CRVUSD_TO_FRXUSD);
@@ -569,7 +569,7 @@ contract RedemptionOperatorTest is Setup {
         vm.mockCallRevert(address(handler), abi.encodeCall(IRedemptionHandler.previewRedeem, (address(revertingPair), redeemAmount)), bytes(""));
 
         KeeperQuote memory quote = _quote(notionalWad);
-        assertTrue(quote.incomplete);
+        assertTrue(quote.incompleteSearch);
         assertEq(quote.pair, address(fallbackPair));
         assertEq(quote.expectedProfit, 1000e18);
         assertEq(quote.routeId, ROUTE_CRVUSD_TO_CRVUSD);
@@ -627,7 +627,7 @@ contract RedemptionOperatorTest is Setup {
 
         vm.prank(bot);
         vm.expectRevert("incompatible pair");
-        keeper.execute(address(pair), ROUTE_CRVUSD_TO_CRVUSD, 10_000e18, 1, 0);
+        keeper.executeRedemption(address(pair), ROUTE_CRVUSD_TO_CRVUSD, 10_000e18, 1, 0);
     }
 
     function test_UsdcRoundTrip_PreservesDustAndRepaysExactPrincipal() public {
@@ -657,10 +657,10 @@ contract RedemptionOperatorTest is Setup {
 
         vm.prank(bot);
         vm.expectRevert("not profitable");
-        keeper.execute(quote.pair, quote.routeId, quote.loanAmount, quote.expectedProfit + crvDust / 2, 0);
+        keeper.executeRedemption(quote.pair, quote.routeId, quote.loanAmount, quote.expectedProfit + crvDust / 2, 0);
     }
 
-    function test_Execute_DoesNotReselectAfterQuoteMoves() public {
+    function test_ExecuteRedemption_DoesNotReselectAfterQuoteMoves() public {
         uint256 notionalWad = 10_000e18;
         _disableCrvUsdFunding();
         KeeperQuote memory quote = _quote(notionalWad);
@@ -672,37 +672,37 @@ contract RedemptionOperatorTest is Setup {
 
         vm.prank(bot);
         vm.expectRevert(failure);
-        keeper.execute(quote.pair, quote.routeId, quote.loanAmount, 1, 0);
+        keeper.executeRedemption(quote.pair, quote.routeId, quote.loanAmount, 1, 0);
     }
 
-    function test_Execute_RejectsUsdcForCrvUsdPair() public {
+    function test_ExecuteRedemption_RejectsUsdcForCrvUsdPair() public {
         address pairAddress = _findPair(Mainnet.CRVUSD_ERC20);
         require(pairAddress != address(0), "pair not found");
 
         vm.prank(bot);
         vm.expectRevert("incompatible pair");
-        keeper.execute(pairAddress, ROUTE_USDC_TO_FRXUSD, 1000e6, 1, 0);
+        keeper.executeRedemption(pairAddress, ROUTE_USDC_TO_FRXUSD, 1000e6, 1, 0);
     }
 
-    function test_Execute_RequiresMinProfit() public {
+    function test_ExecuteRedemption_RequiresMinProfit() public {
         address pairAddress = _findPair(Mainnet.CRVUSD_ERC20);
         require(pairAddress != address(0), "pair not found");
 
         vm.prank(bot);
         vm.expectRevert("invalid min profit");
-        keeper.execute(pairAddress, ROUTE_CRVUSD_TO_CRVUSD, 1000e18, 0, 0);
+        keeper.executeRedemption(pairAddress, ROUTE_CRVUSD_TO_CRVUSD, 1000e18, 0, 0);
     }
 
-    function test_Execute_RequiresLoanAmount() public {
+    function test_ExecuteRedemption_RequiresLoanAmount() public {
         vm.prank(bot);
         vm.expectRevert("invalid loan amount");
-        keeper.execute(address(0), ROUTE_CRVUSD_TO_CRVUSD, 0, 1, 0);
+        keeper.executeRedemption(address(0), ROUTE_CRVUSD_TO_CRVUSD, 0, 1, 0);
     }
 
-    function test_Execute_RejectsUnsupportedRoute() public {
+    function test_ExecuteRedemption_RejectsUnsupportedRoute() public {
         vm.prank(bot);
         vm.expectRevert("unsupported route");
-        keeper.execute(address(1), 4, 1, 1, 0);
+        keeper.executeRedemption(address(1), 4, 1, 1, 0);
     }
 
     function test_CallbacksRequireActiveExecution() public {
@@ -808,6 +808,8 @@ contract RedemptionOperatorTest is Setup {
         redemptionOperator.setApprovals();
         vm.expectRevert("!authorized");
         redemptionOperator.approveRH();
+        vm.expectRevert("!authorized");
+        redemptionOperator.approveRedemptionHandler();
         vm.stopPrank();
     }
 
@@ -934,17 +936,17 @@ contract RedemptionOperatorTest is Setup {
         assertEq(_executeQuote(ELECTRO_WORKER, quote), quote.expectedProfit);
     }
 
-    function _oneSize(uint256 notionalWad) internal pure returns (uint128[] memory sizes) {
-        sizes = new uint128[](1);
-        sizes[0] = uint128(notionalWad);
+    function _oneSize(uint256 notionalWad) internal pure returns (uint128[] memory loanSizes) {
+        loanSizes = new uint128[](1);
+        loanSizes[0] = uint128(notionalWad);
     }
 
     function _quote(uint256 notionalWad) internal view returns (KeeperQuote memory quote) {
         bool ready;
-        (ready, quote.execPayload,, quote.incomplete, quote.expectedProfit) = keeper.checkerForSizes(_oneSize(notionalWad));
+        (ready, quote.execPayload,, quote.incompleteSearch, quote.expectedProfit) = keeper.checkerForSizes(_oneSize(notionalWad));
         assertEq(ready, quote.expectedProfit != 0);
         if (ready) {
-            assertEq(bytes4(quote.execPayload), IRedemptionOperatorKeeper.execute.selector);
+            assertEq(bytes4(quote.execPayload), IRedemptionOperatorKeeper.executeRedemption.selector);
             (quote.pair, quote.routeId, quote.loanAmount,,) = abi.decode(Bytes.slice(quote.execPayload, 4), (address, uint8, uint256, uint256, uint256));
         }
     }

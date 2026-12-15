@@ -30,12 +30,12 @@ contract UpgradeRedemptionOperatorTest is Test {
         assertTrue(operator.approvedCallers(worker));
 
         assertEq(abi.encode(operator.keeperConfig()), abi.encode(initialKeeperConfig()));
-        assertEq(operator.executionCount(), 0);
+        assertEq(operator.executionNonce(), 0);
 
         // At this block some legacy previews revert, but the remaining quotes are unprofitable.
-        (bool canExec, bytes memory payload, IRedemptionOperatorKeeper.KeeperState state, bool incomplete, uint256 expectedProfit) = operator.checker();
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
-        assertTrue(incomplete);
+        (bool canExec, bytes memory payload, IRedemptionOperatorKeeper.CheckerStatus status, bool incompleteSearch, uint256 expectedProfit) = operator.checker();
+        assertEq(uint8(status), uint8(IRedemptionOperatorKeeper.CheckerStatus.NoOpportunity));
+        assertTrue(incompleteSearch);
         assertFalse(canExec);
         assertEq(payload.length, 0);
         assertEq(expectedProfit, 0);
@@ -48,9 +48,9 @@ contract UpgradeRedemptionOperatorTest is Test {
         vm.createSelectFork(vm.envString("MAINNET_URL"), 26_566_870);
         new UpgradeRedemptionOperator().run();
         IRedemptionOperator operator = IRedemptionOperator(Protocol.OPERATOR_REDEMPTION_PROXY);
-        (bool ready, bytes memory payload,, bool incomplete, uint256 profit) = operator.checker();
+        (bool ready, bytes memory payload,, bool incompleteSearch, uint256 profit) = operator.checker();
         assertTrue(ready);
-        assertTrue(incomplete);
+        assertTrue(incompleteSearch);
         assertGe(profit, 5e18);
         assertLt(profit, 10e18);
 

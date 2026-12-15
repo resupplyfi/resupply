@@ -13,18 +13,18 @@ import { IUpgradeOperator } from "src/interfaces/IUpgradeOperator.sol";
 
 /// @notice Initial policy for the upgrade. The manager can replace it with setKeeperConfig.
 function initialKeeperConfig() pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
-    uint128[] memory sizes = new uint128[](8);
-    sizes[0] = 7500e18;
-    sizes[1] = 12_500e18;
-    sizes[2] = 17_500e18;
-    sizes[3] = 30_000e18;
-    sizes[4] = 40_000e18;
-    sizes[5] = 60_000e18;
-    sizes[6] = 120_000e18;
-    sizes[7] = 240_000e18;
+    uint128[] memory loanSizes = new uint128[](8);
+    loanSizes[0] = 7500e18;
+    loanSizes[1] = 12_500e18;
+    loanSizes[2] = 17_500e18;
+    loanSizes[3] = 30_000e18;
+    loanSizes[4] = 40_000e18;
+    loanSizes[5] = 60_000e18;
+    loanSizes[6] = 120_000e18;
+    loanSizes[7] = 240_000e18;
     return IRedemptionOperatorKeeper.KeeperConfig({
         minProfit: 5e18, // crvUSD
-        sizes: sizes
+        loanSizes: loanSizes
     });
 }
 

@@ -19,7 +19,7 @@ import { Protocol, Mainnet } from "src/Constants.sol";
 import { RedemptionPairMock, RedemptionVaultMock } from "test/integration/RedemptionOperator.t.sol";
 
 /// @dev Identity deposit and redemption isolate the effect of trade size on the pool quote.
-/// Profit peaks at 700 crvUSD for a 70,000 crvUSD loan, between two default sizes.
+/// Profit peaks at 700 crvUSD for a 70,000 crvUSD loan, between two default loan sizes.
 contract KeeperMarketMock {
     function previewDeposit(uint256 assets) external pure returns (uint256) {
         return assets;
@@ -72,7 +72,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_SetKeeperConfig_StoresConfigAndEmits() public {
         IKeeper.KeeperConfig memory config = _config(1e18);
         vm.expectEmit(address(operator));
-        emit RedemptionOperator.KeeperConfigSet(config.minProfit, config.sizes);
+        emit RedemptionOperator.KeeperConfigSet(config.minProfit, config.loanSizes);
         vm.prank(Protocol.DEPLOYER);
         operator.setKeeperConfig(config);
         assertEq(abi.encode(operator.keeperConfig()), abi.encode(config));
@@ -100,33 +100,33 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_SetKeeperConfig_ValidatesDefaultSizes() public {
         IKeeper.KeeperConfig memory config = _config(1e18);
         vm.startPrank(Protocol.DEPLOYER);
-        config.sizes = new uint128[](0);
+        config.loanSizes = new uint128[](0);
         vm.expectRevert("invalid size count");
         operator.setKeeperConfig(config);
 
-        config.sizes = new uint128[](10);
+        config.loanSizes = new uint128[](10);
         vm.expectRevert("invalid size count");
         operator.setKeeperConfig(config);
 
-        config.sizes = new uint128[](1);
+        config.loanSizes = new uint128[](1);
         vm.expectRevert("invalid size");
         operator.setKeeperConfig(config);
         vm.stopPrank();
     }
 
     function test_Checker_RequiresConfiguredPolicy() public view {
-        (bool ready, bytes memory payload, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        (bool ready, bytes memory payload, IKeeper.CheckerStatus status, bool incompleteSearch, uint256 profit) = operator.checker();
         assertFalse(ready);
         assertEq(payload.length, 0);
-        assertTrue(state == IKeeper.KeeperState.NotConfigured);
-        assertFalse(incomplete);
+        assertTrue(status == IKeeper.CheckerStatus.NotConfigured);
+        assertFalse(incompleteSearch);
         assertEq(profit, 0);
 
-        uint128[] memory sizes = new uint128[](1);
-        sizes[0] = 10_000e18;
-        (ready,, state,,) = operator.checkerForSizes(sizes);
+        uint128[] memory loanSizes = new uint128[](1);
+        loanSizes[0] = 10_000e18;
+        (ready,, status,,) = operator.checkerForSizes(loanSizes);
         assertFalse(ready);
-        assertTrue(state == IKeeper.KeeperState.NotConfigured);
+        assertTrue(status == IKeeper.CheckerStatus.NotConfigured);
     }
 
     // Size selection
@@ -134,16 +134,16 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_Checker_QuotesAllDefaultsAndSelectsTheBest() public {
         address pair = _mockMarket(1)[0];
         _configure(_config(1e18));
-        uint128[8] memory sizes = [uint128(7500e18), 12_500e18, 17_500e18, 30_000e18, 40_000e18, 60_000e18, 120_000e18, 240_000e18];
-        for (uint256 i = 0; i < sizes.length; i++) {
-            vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (sizes[i])), 1);
+        uint128[8] memory loanSizes = [uint128(7500e18), 12_500e18, 17_500e18, 30_000e18, 40_000e18, 60_000e18, 120_000e18, 240_000e18];
+        for (uint256 i = 0; i < loanSizes.length; i++) {
+            vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (loanSizes[i])), 1);
         }
 
-        (bool ready, bytes memory payload, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        (bool ready, bytes memory payload, IKeeper.CheckerStatus status, bool incompleteSearch, uint256 profit) = operator.checker();
         assertTrue(ready);
-        assertTrue(state == IKeeper.KeeperState.Ready);
-        assertFalse(incomplete);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, 0)));
+        assertTrue(status == IKeeper.CheckerStatus.Ready);
+        assertFalse(incompleteSearch);
+        assertEq(payload, abi.encodeCall(IKeeper.executeRedemption, (pair, ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, 0)));
         assertApproxEqAbs(profit, 685.71e18, 0.01e18);
     }
 
@@ -153,9 +153,9 @@ contract RedemptionOperatorCheckerTest is Setup {
         _configure(config);
         (,,,, uint256 original) = operator.checker();
 
-        uint128[] memory oldSizes = config.sizes;
-        config.sizes = new uint128[](1);
-        config.sizes[0] = 70_000e18;
+        uint128[] memory oldSizes = config.loanSizes;
+        config.loanSizes = new uint128[](1);
+        config.loanSizes[0] = 70_000e18;
         _configure(config);
 
         (,,,, uint256 updated) = operator.checker();
@@ -169,17 +169,17 @@ contract RedemptionOperatorCheckerTest is Setup {
         address pair = _mockMarket(1)[0];
         _configure(_config(1e18));
         // Unsorted inputs, including a size below the pair's minimum.
-        uint128[] memory sizes = new uint128[](3);
-        sizes[0] = 20_000e18;
-        sizes[1] = 50e18;
-        sizes[2] = 30_000e18;
-        (bool ready, bytes memory payload,, bool incomplete, uint256 profit) = operator.checkerForSizes(sizes);
+        uint128[] memory loanSizes = new uint128[](3);
+        loanSizes[0] = 20_000e18;
+        loanSizes[1] = 50e18;
+        loanSizes[2] = 30_000e18;
+        (bool ready, bytes memory payload,, bool incompleteSearch, uint256 profit) = operator.checkerForSizes(loanSizes);
         assertTrue(ready);
-        assertFalse(incomplete);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 30_000e18, 1e18, 0)));
+        assertFalse(incompleteSearch);
+        assertEq(payload, abi.encodeCall(IKeeper.executeRedemption, (pair, ROUTE_CRVUSD_TO_CRVUSD, 30_000e18, 1e18, 0)));
 
-        sizes[1] = 70_000e18;
-        (,,,, uint256 customProfit) = operator.checkerForSizes(sizes);
+        loanSizes[1] = 70_000e18;
+        (,,,, uint256 customProfit) = operator.checkerForSizes(loanSizes);
         (,,,, uint256 defaultProfit) = operator.checker();
         assertEq(customProfit, 700e18);
         assertGt(defaultProfit, profit);
@@ -198,17 +198,17 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_CheckerForSizes_UsesConfiguredMinProfit() public {
         _mockMarket(1);
         _configure(_config(690e18));
-        uint128[] memory sizes = new uint128[](1);
-        sizes[0] = 10_000e18;
-        (bool ready,, IKeeper.KeeperState state,, uint256 profit) = operator.checkerForSizes(sizes);
+        uint128[] memory loanSizes = new uint128[](1);
+        loanSizes[0] = 10_000e18;
+        (bool ready,, IKeeper.CheckerStatus status,, uint256 profit) = operator.checkerForSizes(loanSizes);
         assertFalse(ready);
-        assertTrue(state == IKeeper.KeeperState.BelowMinProfit);
+        assertTrue(status == IKeeper.CheckerStatus.BelowMinProfit);
         assertGt(profit, 0);
 
-        sizes[0] = 70_000e18;
-        (ready,, state,, profit) = operator.checkerForSizes(sizes);
+        loanSizes[0] = 70_000e18;
+        (ready,, status,, profit) = operator.checkerForSizes(loanSizes);
         assertTrue(ready);
-        assertTrue(state == IKeeper.KeeperState.Ready);
+        assertTrue(status == IKeeper.CheckerStatus.Ready);
         assertEq(profit, 700e18);
     }
 
@@ -224,25 +224,25 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.expectCall(handler, failing, 8);
         _configure(_config(1e18));
 
-        (bool ready, bytes memory payload, IKeeper.KeeperState state, bool incomplete,) = operator.checker();
+        (bool ready, bytes memory payload, IKeeper.CheckerStatus status, bool incompleteSearch,) = operator.checker();
         assertTrue(ready);
-        assertTrue(state == IKeeper.KeeperState.Ready);
-        assertTrue(incomplete);
-        assertEq(payload, abi.encodeCall(IKeeper.execute, (pairs[2], ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, 0)));
+        assertTrue(status == IKeeper.CheckerStatus.Ready);
+        assertTrue(incompleteSearch);
+        assertEq(payload, abi.encodeCall(IKeeper.executeRedemption, (pairs[2], ROUTE_CRVUSD_TO_CRVUSD, 60_000e18, 1e18, 0)));
     }
 
     function test_CheckerForSizes_RetriesTheSamePairAfterAFailedPreview() public {
         address pair = _mockMarket(1)[0];
         _configure(_config(1e18));
-        uint128[] memory sizes = new uint128[](2);
-        sizes[0] = 80_000e18;
-        sizes[1] = 70_000e18;
-        uint256 amount = ICurveExchange(operator.reusdScrvPool()).get_dy(1, 0, sizes[0]);
+        uint128[] memory loanSizes = new uint128[](2);
+        loanSizes[0] = 80_000e18;
+        loanSizes[1] = 70_000e18;
+        uint256 amount = ICurveExchange(operator.reusdScrvPool()).get_dy(1, 0, loanSizes[0]);
         vm.mockCallRevert(registry.redemptionHandler(), abi.encodeCall(IRedemptionHandler.previewRedeem, (pair, amount)), "");
 
-        (bool ready,,, bool incomplete, uint256 profit) = operator.checkerForSizes(sizes);
+        (bool ready,,, bool incompleteSearch, uint256 profit) = operator.checkerForSizes(loanSizes);
         assertTrue(ready);
-        assertTrue(incomplete);
+        assertTrue(incompleteSearch);
         assertEq(profit, 700e18);
     }
 
@@ -250,17 +250,17 @@ contract RedemptionOperatorCheckerTest is Setup {
         _mockMarket(1);
         _configure(_config(1e18));
         vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.flashFee.selector), abi.encode(1000e18));
-        (bool ready,, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        (bool ready,, IKeeper.CheckerStatus status, bool incompleteSearch, uint256 profit) = operator.checker();
         assertFalse(ready);
-        assertTrue(state == IKeeper.KeeperState.NoOpportunity);
-        assertFalse(incomplete);
+        assertTrue(status == IKeeper.CheckerStatus.NoOpportunity);
+        assertFalse(incompleteSearch);
         assertEq(profit, 0);
 
         vm.mockCallRevert(registry.redemptionHandler(), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector), "");
-        (ready,, state, incomplete, profit) = operator.checker();
+        (ready,, status, incompleteSearch, profit) = operator.checker();
         assertFalse(ready);
-        assertTrue(state == IKeeper.KeeperState.SearchFailed);
-        assertTrue(incomplete);
+        assertTrue(status == IKeeper.CheckerStatus.SearchFailed);
+        assertTrue(incompleteSearch);
         assertEq(profit, 0);
     }
 
@@ -299,10 +299,10 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_Checker_ReportsProfitBelowMinimum() public {
         _mockMarket(1);
         _configure(_config(690e18));
-        (bool ready, bytes memory payload, IKeeper.KeeperState state,, uint256 profit) = operator.checker();
+        (bool ready, bytes memory payload, IKeeper.CheckerStatus status,, uint256 profit) = operator.checker();
         assertFalse(ready);
         assertEq(payload.length, 0);
-        assertTrue(state == IKeeper.KeeperState.BelowMinProfit);
+        assertTrue(status == IKeeper.CheckerStatus.BelowMinProfit);
         assertApproxEqAbs(profit, 685.71e18, 0.01e18);
     }
 
@@ -332,7 +332,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         (bool success, bytes memory result) = address(operator).call(payload);
         assertTrue(success, "payload executes");
         assertEq(IERC20(operator.crvUsd()).balanceOf(operator.treasury()) - treasuryBefore, profit);
-        assertEq(operator.executionCount(), 1);
+        assertEq(operator.executionNonce(), 1);
 
         // A second keeper sending the same payload fails before borrowing.
         vm.prank(bot);
@@ -343,24 +343,24 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertLt(gasBefore - gasleft(), 50_000, "stale payload fails cheaply");
     }
 
-    function test_Execute_Restricted() public {
+    function test_ExecuteRedemption_Restricted() public {
         vm.expectRevert("caller !approved");
-        operator.execute(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, 0);
+        operator.executeRedemption(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, 0);
     }
 
-    function test_Execute_CustomQuoteInvalidatesDefaultQuote() public {
+    function test_ExecuteRedemption_CustomQuoteInvalidatesDefaultQuote() public {
         _configure(_config(1e15));
         (bool ready, bytes memory payload,,,) = operator.checker();
         assertTrue(ready);
-        uint128[] memory sizes = new uint128[](1);
-        sizes[0] = 5000e18;
-        (bool customReady, bytes memory customPayload,,,) = operator.checkerForSizes(sizes);
+        uint128[] memory loanSizes = new uint128[](1);
+        loanSizes[0] = 5000e18;
+        (bool customReady, bytes memory customPayload,,,) = operator.checkerForSizes(loanSizes);
         assertTrue(customReady);
 
         vm.prank(bot);
         (bool customSuccess,) = address(operator).call(customPayload);
         assertTrue(customSuccess);
-        assertEq(operator.executionCount(), 1);
+        assertEq(operator.executionNonce(), 1);
 
         vm.prank(bot);
         (bool success, bytes memory result) = address(operator).call(payload);
@@ -372,19 +372,19 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_CheckerForSizes_MatchesBestSingleSizeOnFork() public {
         _configure(_config(1e15));
-        uint128[] memory sizes = new uint128[](16);
-        for (uint128 i = 0; i < sizes.length; i++) {
-            sizes[i] = (i + 1) * 5000e18;
+        uint128[] memory loanSizes = new uint128[](16);
+        for (uint128 i = 0; i < loanSizes.length; i++) {
+            loanSizes[i] = (i + 1) * 5000e18;
         }
         uint256 beforeGas = gasleft();
-        (bool ready,,,, uint256 profit) = operator.checkerForSizes{ gas: 50_000_000 }(sizes);
+        (bool ready,,,, uint256 profit) = operator.checkerForSizes{ gas: 50_000_000 }(loanSizes);
         emit log_named_uint("16-size checker gas", beforeGas - gasleft());
         assertTrue(ready);
 
         uint256 best;
         uint128[] memory single = new uint128[](1);
-        for (uint256 i = 0; i < sizes.length; i++) {
-            single[0] = sizes[i];
+        for (uint256 i = 0; i < loanSizes.length; i++) {
+            single[0] = loanSizes[i];
             (,,,, uint256 quoted) = operator.checkerForSizes(single);
             if (quoted > best) best = quoted;
         }

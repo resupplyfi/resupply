@@ -64,7 +64,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         Candidate[] candidates;
         bool hasCrvUsd;
         bool hasFrxUsd;
-        bool incomplete;
+        bool incompleteSearch;
         bool hasUsablePreview;
     }
 
@@ -101,12 +101,12 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     address public manager;
     bytes32 private activeCallbackHash;
     KeeperConfig private _keeperConfig;
-    /// @notice Number of completed executions. A quote is valid only while this is unchanged.
-    uint256 public override executionCount;
+    /// @notice Each successful redemption increments this nonce and invalidates outstanding quotes.
+    uint256 public override executionNonce;
 
     event CallerApproved(address indexed account, bool status);
     event ManagerSet(address indexed manager);
-    event KeeperConfigSet(uint256 minProfit, uint128[] sizes);
+    event KeeperConfigSet(uint256 minProfit, uint128[] loanSizes);
     event Swept(address indexed token, address indexed to, uint256 amount);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -163,11 +163,11 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     /// @notice Set the default grid and the minimum profit for both checker calls.
     function setKeeperConfig(KeeperConfig calldata config) external onlyOwnerOrManager {
-        _validateSizes(config.sizes, MAX_DEFAULT_SIZES);
+        _validateSizes(config.loanSizes, MAX_DEFAULT_SIZES);
         require(config.minProfit != 0, "invalid min profit");
 
         _keeperConfig = config;
-        emit KeeperConfigSet(config.minProfit, config.sizes);
+        emit KeeperConfigSet(config.minProfit, config.loanSizes);
     }
 
     function keeperConfig() external view override returns (KeeperConfig memory) {
@@ -175,9 +175,15 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function execute(address pair, uint8 routeId, uint256 loanAmount, uint256 minProfit, uint256 sequence) external override onlyApproved nonReentrant {
+    function executeRedemption(
+        address pair,
+        uint8 routeId,
+        uint256 loanAmount,
+        uint256 minProfit,
+        uint256 nonce
+    ) external override onlyApproved nonReentrant {
         // Fail cheaply when another execution has already used this quote.
-        require(sequence == executionCount, "stale quote");
+        require(nonce == executionNonce, "stale quote");
         require(loanAmount != 0, "invalid loan amount");
         require(minProfit != 0, "invalid min profit");
         require(activeCallbackHash == bytes32(0), "execution active");
@@ -198,48 +204,80 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function checker() external view override returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
-        return _checker(_keeperConfig.sizes);
+    function checker()
+        external
+        view
+        override
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
+        return _checker(_keeperConfig.loanSizes);
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
-        _validateSizes(sizes, MAX_CUSTOM_SIZES);
-        return _checker(sizes);
+    function checkerForSizes(uint128[] calldata loanSizes)
+        external
+        view
+        override
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
+        _validateSizes(loanSizes, MAX_CUSTOM_SIZES);
+        return _checker(loanSizes);
     }
 
-    function _validateSizes(uint128[] calldata sizes, uint256 maxSizes) internal pure {
-        require(sizes.length != 0 && sizes.length <= maxSizes, "invalid size count");
-        for (uint256 i = 0; i < sizes.length; i++) {
-            require(sizes[i] != 0, "invalid size");
+    function _validateSizes(uint128[] calldata loanSizes, uint256 maxSizes) internal pure {
+        require(loanSizes.length != 0 && loanSizes.length <= maxSizes, "invalid size count");
+        for (uint256 i = 0; i < loanSizes.length; i++) {
+            require(loanSizes[i] != 0, "invalid size");
         }
     }
 
-    function _checker(uint128[] memory sizes) internal view returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
+    function _checker(uint128[] memory loanSizes)
+        internal
+        view
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
         KeeperConfig storage config = _keeperConfig;
-        if (config.minProfit == 0) return (false, "", KeeperState.NotConfigured, false, 0);
+        if (config.minProfit == 0) return (false, "", CheckerStatus.NotConfigured, false, 0);
 
         Search memory search = _loadSearch();
         BestQuote memory best;
         for (uint8 route = ROUTE_CRVUSD_TO_CRVUSD; route <= ROUTE_USDC_TO_FRXUSD; route++) {
             (,, address underlying) = _routeConfiguration(route);
             if (underlying == crvUsd ? !search.hasCrvUsd : !search.hasFrxUsd) continue;
-            for (uint256 i = 0; i < sizes.length; i++) {
-                BestQuote memory quote = _quoteRoute(search, route, sizes[i]);
+            for (uint256 i = 0; i < loanSizes.length; i++) {
+                BestQuote memory quote = _quoteRoute(search, route, loanSizes[i]);
                 if (quote.expectedProfit > best.expectedProfit) best = quote;
             }
         }
 
-        incomplete = search.incomplete;
+        incompleteSearch = search.incompleteSearch;
         expectedProfit = best.expectedProfit;
         if (expectedProfit == 0) {
-            state = incomplete && !search.hasUsablePreview ? KeeperState.SearchFailed : KeeperState.NoOpportunity;
+            status = incompleteSearch && !search.hasUsablePreview ? CheckerStatus.SearchFailed : CheckerStatus.NoOpportunity;
         } else if (expectedProfit < config.minProfit) {
-            state = KeeperState.BelowMinProfit;
+            status = CheckerStatus.BelowMinProfit;
         } else {
-            state = KeeperState.Ready;
+            status = CheckerStatus.Ready;
             canExec = true;
-            execPayload = abi.encodeCall(this.execute, (best.pair, best.routeId, best.loanAmount, config.minProfit, executionCount));
+            execPayload = abi.encodeCall(this.executeRedemption, (best.pair, best.routeId, best.loanAmount, config.minProfit, executionNonce));
         }
     }
 
@@ -311,7 +349,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             // Reject a direct call that exhausted its gas. Failures further down the call chain
             // may still return gas through the handler and count as an incomplete search.
             require(gasleft() > gasBefore / 64, "out of gas");
-            search.incomplete = true;
+            search.incompleteSearch = true;
             return 0;
         }
     }
@@ -428,7 +466,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             profit = crvProceeds - totalOwed;
         }
 
-        executionCount++;
+        executionNonce++;
         IERC20(crvUsd).safeTransfer(treasury, profit);
         emit RedemptionExecuted(data.caller, data.pair, data.routeId, loanAsset, data.loanAmount, reusdOut, profit);
     }
@@ -510,8 +548,13 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         return IResupplyRegistry(registry).redemptionHandler();
     }
 
-    // Approve current RH. Useful if address changes.
-    function approveRH() public onlyOwnerOrManager {
+    /// @notice Legacy alias for approveRedemptionHandler().
+    function approveRH() external {
+        approveRedemptionHandler();
+    }
+
+    /// @notice Renew the reUSD allowance after the registry changes redemption handlers.
+    function approveRedemptionHandler() public onlyOwnerOrManager {
         IERC20(reusd).forceApprove(_redemptionHandler(), type(uint256).max);
     }
 

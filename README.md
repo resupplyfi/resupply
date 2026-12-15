@@ -48,7 +48,7 @@ forge script script/actions/DeployRouterSwappers.s.sol:DeployRouterSwappers \
 
 ## Redemption keeper
 
-This upgrade removes `isProfitable` and `executeRedemption`. Switch bots at the proxy upgrade. Build the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol) with `forge build`. Anyone can quote. Check `operator.approvedCallers(signerAddress)` once at startup.
+This upgrade replaces `isProfitable` with `checker()` and changes `executeRedemption` from six arguments to five. Switch bots at the proxy upgrade. Build the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol) with `forge build`. Anyone can quote. Check `operator.approvedCallers(signerAddress)` once at startup.
 
 Call `checker()` once per block and send its payload unchanged to the same mainnet proxy. The checker uses the configured `minProfit` for both the quote and execution. The keeper pays gas separately.
 
@@ -60,8 +60,8 @@ const operator = new Contract("0x3F7C15d053Ab332D194D0040815E466d34387E40", abi,
 const failures = { 1: "NotConfigured", 3: "SearchFailed" }
 
 const quote = await operator.checker()
-if (failures[quote.state]) throw new Error(failures[quote.state])
-if (quote.incomplete) console.warn("Some redemption previews failed")
+if (failures[quote.status]) throw new Error(failures[quote.status])
+if (quote.incompleteSearch) console.warn("Some redemption previews failed")
 if (quote.canExec) {
     await signer.sendTransaction({
         to: operator.address,
@@ -70,9 +70,9 @@ if (quote.canExec) {
 }
 ```
 
-- Alert on errors. `incomplete` means some previews failed. A ready quote is still usable.
+- Alert on errors. `incompleteSearch` means some previews failed. A ready quote is still usable.
 - `expectedProfit` is an estimate. Read `profit` from the receipt's `RedemptionExecuted` event for the actual transfer. Both are crvUSD before gas, with 18 decimals.
-- `checker()` follows the manager's 1–9 sizes in `(await operator.keeperConfig()).sizes`. To override them for one call, use `operator.checkerForSizes(sizes)` with 1–16 nonzero amounts, each scaled by `1e18` even for USDC routes.
+- `checker()` follows the manager's 1–9 sizes in `(await operator.keeperConfig()).loanSizes`. To override them for one call, use `operator.checkerForSizes(loanSizes)` with 1–16 nonzero amounts, each scaled by `1e18` even for USDC routes.
 - For smaller RPC limits, split the grid at the same `blockTag`. Send only the ready quote with the highest `expectedProfit`. One successful execution invalidates the others.
 
 Test any new default grid against the target RPC gas limit before calling `setKeeperConfig`.
