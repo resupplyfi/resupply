@@ -46,6 +46,9 @@ jobs:
       - name: Build production contracts and scripts
         run: forge build --skip test
 
+      - name: Check the optimized redemption keeper read budget
+        run: forge test --match-path test/integration/UpgradeRedemptionOperator.t.sol --match-test test_Checker_GasOnFork
+
   test:
     strategy:
       fail-fast: true

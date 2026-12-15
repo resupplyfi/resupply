@@ -9,9 +9,12 @@ interface IRedemptionOperator is IRedemptionOperatorKeeper {
     function revokeAllApprovals() external;
     function setManager(address manager) external;
     function setApprovedCaller(address caller, bool status) external;
+    function setKeeperConfig(KeeperConfig calldata config) external;
     function sweep(address token, address to, uint256 amount) external;
+    /// @notice Approve the current redemption handler to spend reUSD.
+    function approveRedemptionHandler() external;
+    /// @notice Legacy alias for approveRedemptionHandler().
     function approveRH() external;
 
-    function approvedCallers(address caller) external view returns (bool);
     function manager() external view returns (address);
 }

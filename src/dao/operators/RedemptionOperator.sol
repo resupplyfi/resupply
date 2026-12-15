@@ -20,21 +20,20 @@ import { BaseUpgradeableOperator } from "src/dao/operators/BaseUpgradeableOperat
 contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeable, IERC3156FlashBorrower, IMorphoFlashLoanCallback, IRedemptionOperatorKeeper {
     using SafeERC20 for IERC20;
 
-    uint8 internal constant ROUTE_NONE = 0;
     uint8 internal constant ROUTE_CRVUSD_TO_CRVUSD = 1;
     uint8 internal constant ROUTE_CRVUSD_TO_FRXUSD = 2;
     uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
 
     uint256 internal constant USDC_WAD_SCALE = 1e12;
+    uint256 internal constant MAX_DEFAULT_SIZES = 9;
+    uint256 internal constant MAX_CUSTOM_SIZES = 16;
 
     struct CallbackData {
         address caller;
         address pair;
         uint8 routeId;
         uint256 loanAmount;
-        uint256 minReusdFromSwap;
         uint256 minProfit;
-        uint256 maxFeePct;
     }
 
     struct FundingQuote {
@@ -45,25 +44,28 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         uint256 settlementAmount;
     }
 
-    struct FundingQuotes {
-        FundingQuote crvToCrv;
-        FundingQuote crvToFrx;
-        FundingQuote usdcToFrx;
-    }
-
-    struct RedemptionQuote {
-        bool available;
-        uint256 underlyingAmount;
-        uint256 collateralShares;
-    }
-
     struct BestQuote {
         address pair;
         uint256 expectedProfit;
-        uint256 redeemAmount;
         uint8 routeId;
-        address loanAsset;
         uint256 loanAmount;
+    }
+
+    struct Candidate {
+        address pair;
+        address underlying;
+        uint256 minimumRedemption;
+        uint256 maxShares;
+        bool maxSharesLoaded;
+    }
+
+    struct Search {
+        address handler;
+        Candidate[] candidates;
+        bool hasCrvUsd;
+        bool hasFrxUsd;
+        bool incompleteSearch;
+        bool hasUsablePreview;
     }
 
     bytes32 private constant FLASH_CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
@@ -95,13 +97,16 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     int128 public constant crvUsdIndexFrxPool = 1;
     int128 public constant frxUsdIndexFrxPool = 0;
 
-    mapping(address => bool) public approvedCallers;
+    mapping(address => bool) public override approvedCallers;
     address public manager;
     bytes32 private activeCallbackHash;
+    KeeperConfig private _keeperConfig;
+    /// @notice Each successful redemption increments this nonce and invalidates outstanding quotes.
+    uint256 public override executionNonce;
 
     event CallerApproved(address indexed account, bool status);
     event ManagerSet(address indexed manager);
-    event RedemptionExecuted(address indexed caller, address indexed pair, uint8 indexed routeId, address loanAsset, uint256 loanAmount, uint256 reusdAmount, uint256 profit);
+    event KeeperConfigSet(uint256 minProfit, uint128[] loanSizes);
     event Swept(address indexed token, address indexed to, uint256 amount);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -156,22 +161,37 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         emit CallerApproved(_caller, _status);
     }
 
-    /// @notice Executes exactly one previously quoted redemption route.
-    /// @param bestPair Pair returned by `isProfitable`.
-    /// @param routeId Append-only route identifier returned by `isProfitable`.
-    /// @param loanAmount Native-unit loan amount returned by `isProfitable`.
-    /// @param minReusdFromSwap Minimum reUSD acquired before redemption.
-    /// @param minProfit Minimum realized profit, denominated in crvUSD.
-    /// @param maxFeePct Max redemption fee percentage (1e18 precision).
-    function executeRedemption(address bestPair, uint8 routeId, uint256 loanAmount, uint256 minReusdFromSwap, uint256 minProfit, uint256 maxFeePct) external override onlyApproved nonReentrant {
+    /// @notice Set the default grid and the minimum profit for both checker calls.
+    function setKeeperConfig(KeeperConfig calldata config) external onlyOwnerOrManager {
+        _validateSizes(config.loanSizes, MAX_DEFAULT_SIZES);
+        require(config.minProfit != 0, "invalid min profit");
+
+        _keeperConfig = config;
+        emit KeeperConfigSet(config.minProfit, config.loanSizes);
+    }
+
+    function keeperConfig() external view override returns (KeeperConfig memory) {
+        return _keeperConfig;
+    }
+
+    /// @inheritdoc IRedemptionOperatorKeeper
+    function executeRedemption(
+        address pair,
+        uint8 routeId,
+        uint256 loanAmount,
+        uint256 minProfit,
+        uint256 nonce
+    ) external override onlyApproved nonReentrant {
+        // Fail cheaply when another execution has already used this quote.
+        require(nonce == executionNonce, "stale quote");
         require(loanAmount != 0, "invalid loan amount");
         require(minProfit != 0, "invalid min profit");
         require(activeCallbackHash == bytes32(0), "execution active");
 
         (address loanAsset, address lender, address pairUnderlying) = _routeConfiguration(routeId);
-        require(IResupplyPair(bestPair).underlying() == pairUnderlying, "incompatible pair");
+        require(IResupplyPair(pair).underlying() == pairUnderlying, "incompatible pair");
 
-        bytes memory data = abi.encode(CallbackData({ caller: msg.sender, pair: bestPair, routeId: routeId, loanAmount: loanAmount, minReusdFromSwap: minReusdFromSwap, minProfit: minProfit, maxFeePct: maxFeePct }));
+        bytes memory data = abi.encode(CallbackData({ caller: msg.sender, pair: pair, routeId: routeId, loanAmount: loanAmount, minProfit: minProfit }));
         activeCallbackHash = keccak256(data);
 
         if (lender == crvUsdFlashLender) {
@@ -183,63 +203,178 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         require(activeCallbackHash == bytes32(0), "callback not executed");
     }
 
-    /// @notice Finds the globally most profitable route and pair for a stablecoin notional.
-    /// @dev Profit is crvUSD-denominated. Loan amount is returned in the loan asset's native units.
-    function isProfitable(uint256 notionalWad) external view override returns (address bestPair, uint256 expectedProfit, uint256 redeemAmount, uint8 routeId, address loanAsset, uint256 loanAmount) {
-        if (notionalWad == 0) return (address(0), 0, 0, ROUTE_NONE, address(0), 0);
+    /// @inheritdoc IRedemptionOperatorKeeper
+    function checker()
+        external
+        view
+        override
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
+        return _checker(_keeperConfig.loanSizes);
+    }
 
-        FundingQuotes memory funding = _quoteFundingRoutes(notionalWad);
+    /// @inheritdoc IRedemptionOperatorKeeper
+    function checkerForSizes(uint128[] calldata loanSizes)
+        external
+        view
+        override
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
+        _validateSizes(loanSizes, MAX_CUSTOM_SIZES);
+        return _checker(loanSizes);
+    }
+
+    function _validateSizes(uint128[] calldata loanSizes, uint256 maxSizes) internal pure {
+        require(loanSizes.length != 0 && loanSizes.length <= maxSizes, "invalid size count");
+        for (uint256 i = 0; i < loanSizes.length; i++) {
+            require(loanSizes[i] != 0, "invalid size");
+        }
+    }
+
+    function _checker(uint128[] memory loanSizes)
+        internal
+        view
+        returns (
+            bool canExec,
+            bytes memory execPayload,
+            CheckerStatus status,
+            bool incompleteSearch,
+            uint256 expectedProfit
+        )
+    {
+        KeeperConfig storage config = _keeperConfig;
+        if (config.minProfit == 0) return (false, "", CheckerStatus.NotConfigured, false, 0);
+
+        Search memory search = _loadSearch();
         BestQuote memory best;
-
-        address[] memory pairs = IResupplyRegistry(registry).getAllPairAddresses();
-        address handler = _redemptionHandler();
-
-        for (uint256 i = 0; i < pairs.length; i++) {
-            address pairAddress = pairs[i];
-            IResupplyPair pair = IResupplyPair(pairAddress);
-            address underlying = pair.underlying();
-
-            if (underlying == crvUsd && funding.crvToCrv.available) {
-                best = _scoreCrvUsdPair(best, pairAddress, pair, handler, funding.crvToCrv);
-            } else if (underlying == frxUsd) {
-                best = _scoreFrxUsdPair(best, pairAddress, pair, handler, funding);
+        for (uint8 route = ROUTE_CRVUSD_TO_CRVUSD; route <= ROUTE_USDC_TO_FRXUSD; route++) {
+            (,, address underlying) = _routeConfiguration(route);
+            if (underlying == crvUsd ? !search.hasCrvUsd : !search.hasFrxUsd) continue;
+            for (uint256 i = 0; i < loanSizes.length; i++) {
+                BestQuote memory quote = _quoteRoute(search, route, loanSizes[i]);
+                if (quote.expectedProfit > best.expectedProfit) best = quote;
             }
         }
 
-        return (best.pair, best.expectedProfit, best.redeemAmount, best.routeId, best.loanAsset, best.loanAmount);
+        incompleteSearch = search.incompleteSearch;
+        expectedProfit = best.expectedProfit;
+        if (expectedProfit == 0) {
+            status = incompleteSearch && !search.hasUsablePreview ? CheckerStatus.SearchFailed : CheckerStatus.NoOpportunity;
+        } else if (expectedProfit < config.minProfit) {
+            status = CheckerStatus.BelowMinProfit;
+        } else {
+            status = CheckerStatus.Ready;
+            canExec = true;
+            execPayload = abi.encodeCall(this.executeRedemption, (best.pair, best.routeId, best.loanAmount, config.minProfit, executionNonce));
+        }
     }
 
-    function _quoteFundingRoutes(uint256 notionalWad) internal view returns (FundingQuotes memory funding) {
-        IFrxUsd frxUsdToken = IFrxUsd(frxUsd);
-        bool frxUsdEnabled = !frxUsdToken.isPaused();
+    function _loadSearch() internal view returns (Search memory search) {
+        search.handler = _redemptionHandler();
+        address[] memory pairs = IResupplyRegistry(registry).getAllPairAddresses();
+        search.candidates = new Candidate[](pairs.length);
 
-        IERC3156FlashLender crvLender = IERC3156FlashLender(crvUsdFlashLender);
-        if (crvLender.maxFlashLoan(crvUsd) >= notionalWad) {
-            uint256 repaymentAmount = notionalWad + crvLender.flashFee(crvUsd, notionalWad);
-            uint256 crvPairRedeem = _quoteAcquisition(ROUTE_CRVUSD_TO_CRVUSD, notionalWad);
-            uint256 frxPairRedeem = frxUsdEnabled ? _quoteAcquisition(ROUTE_CRVUSD_TO_FRXUSD, notionalWad) : 0;
+        for (uint256 i = 0; i < pairs.length; i++) {
+            IResupplyPair pair = IResupplyPair(pairs[i]);
+            address underlying = pair.underlying();
+            if (underlying != crvUsd && underlying != frxUsd) continue;
 
-            funding.crvToCrv = FundingQuote({ available: crvPairRedeem != 0, routeId: ROUTE_CRVUSD_TO_CRVUSD, loanAmount: notionalWad, redeemAmount: crvPairRedeem, settlementAmount: repaymentAmount });
-            funding.crvToFrx = FundingQuote({ available: frxPairRedeem != 0, routeId: ROUTE_CRVUSD_TO_FRXUSD, loanAmount: notionalWad, redeemAmount: frxPairRedeem, settlementAmount: repaymentAmount });
+            // A pair without debt cannot be redeemed at any size.
+            (uint128 borrowed,) = pair.totalBorrow();
+            if (borrowed == 0) continue;
+
+            Candidate memory candidate = search.candidates[i];
+            candidate.pair = pairs[i];
+            candidate.underlying = underlying;
+            candidate.minimumRedemption = pair.minimumRedemption();
+            if (underlying == crvUsd) search.hasCrvUsd = true;
+            else search.hasFrxUsd = true;
         }
+    }
 
-        uint256 usdcLoanAmount = notionalWad / USDC_WAD_SCALE;
-        if (frxUsdEnabled && usdcLoanAmount != 0 && IERC20(usdc).balanceOf(morpho) >= usdcLoanAmount && IERC4626(frxUsdCustodian).maxDeposit(address(this)) >= usdcLoanAmount && frxUsdToken.minters(frxUsdCustodian)) {
-            uint256 redeemAmount = _quoteAcquisition(ROUTE_USDC_TO_FRXUSD, usdcLoanAmount);
-            if (redeemAmount == 0) return funding;
+    /// @dev Quotes the best pair for one route at one stablecoin notional.
+    function _quoteRoute(Search memory search, uint8 routeId, uint256 notionalWad) internal view returns (BestQuote memory quote) {
+        FundingQuote memory funding = _quoteFunding(routeId, notionalWad);
+        if (!funding.available) return quote;
+
+        (,, address underlying) = _routeConfiguration(routeId);
+        address bestPair;
+        uint256 bestUnderlying;
+        for (uint256 i = 0; i < search.candidates.length; i++) {
+            Candidate memory candidate = search.candidates[i];
+            if (candidate.underlying != underlying) continue;
+
+            // Every pair shares the funding, so the largest output is the most profitable.
+            uint256 underlyingAmount = _previewCandidate(search, candidate, funding.redeemAmount);
+            if (underlyingAmount > bestUnderlying) {
+                bestUnderlying = underlyingAmount;
+                bestPair = candidate.pair;
+            }
+        }
+        if (bestPair == address(0)) return quote;
+
+        uint256 profit = _quoteProfit(funding, bestUnderlying);
+        if (profit == 0) return quote;
+        return BestQuote({ pair: bestPair, expectedProfit: profit, routeId: routeId, loanAmount: funding.loanAmount });
+    }
+
+    /// @dev Returns the underlying a pair would pay for `redeemAmount`, or zero if it cannot take it.
+    function _previewCandidate(Search memory search, Candidate memory candidate, uint256 redeemAmount) internal view returns (uint256) {
+        if (redeemAmount < candidate.minimumRedemption) return 0;
+
+        uint256 gasBefore = gasleft();
+        // Legacy vaults can revert on low liquidity. Skip only this pair at this size.
+        try IRedemptionHandler(search.handler).previewRedeem(candidate.pair, redeemAmount) returns (uint256 underlyingAmount, uint256 collateralShares, uint256) {
+            if (underlyingAmount == 0) return 0;
+            if (!candidate.maxSharesLoaded) {
+                candidate.maxShares = _maxRedeemableCollateral(candidate.pair, IResupplyPair(candidate.pair));
+                candidate.maxSharesLoaded = true;
+            }
+            if (collateralShares > candidate.maxShares) return 0;
+            search.hasUsablePreview = true;
+            return underlyingAmount;
+        } catch {
+            // Reject a direct call that exhausted its gas. Failures further down the call chain
+            // may still return gas through the handler and count as an incomplete search.
+            require(gasleft() > gasBefore / 64, "out of gas");
+            search.incompleteSearch = true;
+            return 0;
+        }
+    }
+
+    /// @dev Quotes the loan, acquired reUSD and settlement for one route at a stablecoin notional.
+    function _quoteFunding(uint8 routeId, uint256 notionalWad) internal view returns (FundingQuote memory funding) {
+        if (routeId == ROUTE_USDC_TO_FRXUSD) {
+            IFrxUsd frxUsdToken = IFrxUsd(frxUsd);
+            uint256 usdcLoanAmount = notionalWad / USDC_WAD_SCALE;
+            if (frxUsdToken.isPaused() || usdcLoanAmount == 0 || IERC20(usdc).balanceOf(morpho) < usdcLoanAmount || IERC4626(frxUsdCustodian).maxDeposit(address(this)) < usdcLoanAmount || !frxUsdToken.minters(frxUsdCustodian)) return funding;
+
+            uint256 usdcRedeemAmount = _quoteAcquisition(ROUTE_USDC_TO_FRXUSD, usdcLoanAmount);
+            if (usdcRedeemAmount == 0) return funding;
 
             uint256 frxUsdForRepayment = IERC4626(frxUsdCustodian).previewWithdraw(usdcLoanAmount);
-            funding.usdcToFrx = FundingQuote({ available: frxUsdForRepayment != 0, routeId: ROUTE_USDC_TO_FRXUSD, loanAmount: usdcLoanAmount, redeemAmount: redeemAmount, settlementAmount: frxUsdForRepayment });
+            return FundingQuote({ available: frxUsdForRepayment != 0, routeId: routeId, loanAmount: usdcLoanAmount, redeemAmount: usdcRedeemAmount, settlementAmount: frxUsdForRepayment });
         }
-    }
 
-    function _scoreCrvUsdPair(BestQuote memory best, address pairAddress, IResupplyPair pair, address handler, FundingQuote memory funding) internal view returns (BestQuote memory) {
-        uint256 minimumRedemption = pair.minimumRedemption();
-        RedemptionQuote memory redemption = _previewRedemption(pairAddress, handler, funding, minimumRedemption);
-        if (!redemption.available) return best;
+        IERC3156FlashLender crvLender = IERC3156FlashLender(crvUsdFlashLender);
+        if (crvLender.maxFlashLoan(crvUsd) < notionalWad) return funding;
+        if (routeId == ROUTE_CRVUSD_TO_FRXUSD && IFrxUsd(frxUsd).isPaused()) return funding;
 
-        if (redemption.collateralShares > _maxRedeemableCollateral(pairAddress, pair)) return best;
-        return _score(best, pairAddress, funding, redemption.underlyingAmount);
+        uint256 redeemAmount = _quoteAcquisition(routeId, notionalWad);
+        if (redeemAmount == 0) return funding;
+        return FundingQuote({ available: true, routeId: routeId, loanAmount: notionalWad, redeemAmount: redeemAmount, settlementAmount: notionalWad + crvLender.flashFee(crvUsd, notionalWad) });
     }
 
     function _maxRedeemableCollateral(address pairAddress, IResupplyPair pair) internal view returns (uint256) {
@@ -250,45 +385,6 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         uint256 maxRedeem = IERC4626(pair.collateral()).maxRedeem(gauge);
         uint256 totalCollateral = pair.totalCollateral();
         return totalCollateral < maxRedeem ? totalCollateral : maxRedeem;
-    }
-
-    function _scoreFrxUsdPair(BestQuote memory best, address pairAddress, IResupplyPair pair, address handler, FundingQuotes memory funding) internal view returns (BestQuote memory) {
-        if (!funding.crvToFrx.available && !funding.usdcToFrx.available) return best;
-
-        uint256 minimumRedemption = pair.minimumRedemption();
-        RedemptionQuote memory crvRedemption = _previewRedemption(pairAddress, handler, funding.crvToFrx, minimumRedemption);
-        RedemptionQuote memory usdcRedemption = _previewRedemption(pairAddress, handler, funding.usdcToFrx, minimumRedemption);
-        if (!crvRedemption.available && !usdcRedemption.available) return best;
-
-        uint256 maxCollateralRedeem = IERC4626(pair.collateral()).maxRedeem(pairAddress);
-        if (crvRedemption.available && crvRedemption.collateralShares <= maxCollateralRedeem) {
-            best = _score(best, pairAddress, funding.crvToFrx, crvRedemption.underlyingAmount);
-        }
-        if (usdcRedemption.available && usdcRedemption.collateralShares <= maxCollateralRedeem) {
-            best = _score(best, pairAddress, funding.usdcToFrx, usdcRedemption.underlyingAmount);
-        }
-        return best;
-    }
-
-    function _previewRedemption(address pair, address handler, FundingQuote memory funding, uint256 minimumRedemption) internal view returns (RedemptionQuote memory redemption) {
-        if (!funding.available || funding.redeemAmount < minimumRedemption) return redemption;
-
-        (redemption.underlyingAmount, redemption.collateralShares,) = IRedemptionHandler(handler).previewRedeem(pair, funding.redeemAmount);
-        redemption.available = redemption.underlyingAmount != 0;
-    }
-
-    function _score(BestQuote memory best, address pair, FundingQuote memory funding, uint256 underlyingAmount) internal view returns (BestQuote memory) {
-        uint256 candidateProfit = _quoteProfit(funding, underlyingAmount);
-        if (candidateProfit == 0) return best;
-        if (candidateProfit < best.expectedProfit || (candidateProfit == best.expectedProfit && best.routeId != ROUTE_NONE && funding.routeId >= best.routeId)) return best;
-
-        best.pair = pair;
-        best.expectedProfit = candidateProfit;
-        best.redeemAmount = funding.redeemAmount;
-        best.routeId = funding.routeId;
-        best.loanAsset = _loanAsset(funding.routeId);
-        best.loanAmount = funding.loanAmount;
-        return best;
     }
 
     function _quoteProfit(FundingQuote memory funding, uint256 underlyingAmount) internal view returns (uint256) {
@@ -340,11 +436,11 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         (address loanAsset,, address pairUnderlying) = _routeConfiguration(data.routeId);
         require(pair.underlying() == pairUnderlying, "incompatible pair");
 
-        uint256 reusdOut = _acquireReusd(data.routeId, data.loanAmount, data.minReusdFromSwap);
-        require(reusdOut >= data.minReusdFromSwap, "insufficient reusd");
+        // Enforce the combined cost of swaps and redemption fees through the final profit floor.
+        uint256 reusdOut = _acquireReusd(data.routeId, data.loanAmount);
         require(reusdOut >= pair.minimumRedemption(), "redeem below min");
 
-        uint256 underlyingOut = IRedemptionHandler(_redemptionHandler()).redeemFromPair(data.pair, reusdOut, data.maxFeePct, address(this), true);
+        uint256 underlyingOut = IRedemptionHandler(_redemptionHandler()).redeemFromPair(data.pair, reusdOut, type(uint256).max, address(this), true);
 
         uint256 crvProceeds;
         if (data.routeId == ROUTE_CRVUSD_TO_CRVUSD) {
@@ -370,6 +466,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             profit = crvProceeds - totalOwed;
         }
 
+        executionNonce++;
         IERC20(crvUsd).safeTransfer(treasury, profit);
         emit RedemptionExecuted(data.caller, data.pair, data.routeId, loanAsset, data.loanAmount, reusdOut, profit);
     }
@@ -405,10 +502,10 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         return ICurveExchange(reusdSfrxPool).get_dy(sfrxIndex, reusdIndexSfrx, sfrxOut);
     }
 
-    function _acquireReusd(uint8 routeId, uint256 amount, uint256 minReusdFromSwap) internal returns (uint256) {
+    function _acquireReusd(uint8 routeId, uint256 amount) internal returns (uint256) {
         if (routeId == ROUTE_CRVUSD_TO_CRVUSD) {
             uint256 shares = IERC4626(sCrvUsd).deposit(amount, address(this));
-            return ICurveExchange(reusdScrvPool).exchange(scrvIndex, reusdIndexScrv, shares, minReusdFromSwap, address(this));
+            return ICurveExchange(reusdScrvPool).exchange(scrvIndex, reusdIndexScrv, shares, 0, address(this));
         }
 
         uint256 frxAmount;
@@ -421,19 +518,11 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
 
         uint256 sfrxOut = ICurveExchange(frxusdSfrxusdPool).exchange(frxusdIndexFraxPool, sfrxusdIndexFraxPool, frxAmount, 0, address(this));
-        return ICurveExchange(reusdSfrxPool).exchange(sfrxIndex, reusdIndexSfrx, sfrxOut, minReusdFromSwap, address(this));
+        return ICurveExchange(reusdSfrxPool).exchange(sfrxIndex, reusdIndexSfrx, sfrxOut, 0, address(this));
     }
 
     function _swapFrxToCrv(uint256 amount) internal returns (uint256) {
         return ICurveExchange(crvUsdFrxUsdPool).exchange(frxUsdIndexFrxPool, crvUsdIndexFrxPool, amount, 0, address(this));
-    }
-
-    function _loanAsset(uint8 routeId) internal pure returns (address) {
-        if (routeId == ROUTE_CRVUSD_TO_CRVUSD || routeId == ROUTE_CRVUSD_TO_FRXUSD) {
-            return crvUsd;
-        }
-        if (routeId == ROUTE_USDC_TO_FRXUSD) return usdc;
-        revert("unsupported route");
     }
 
     function _routeConfiguration(uint8 routeId) internal pure returns (address loanAsset, address lender, address pairUnderlying) {
@@ -459,8 +548,13 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         return IResupplyRegistry(registry).redemptionHandler();
     }
 
-    // Approve current RH. Useful if address changes.
-    function approveRH() public onlyOwnerOrManager {
+    /// @notice Legacy alias for approveRedemptionHandler().
+    function approveRH() external {
+        approveRedemptionHandler();
+    }
+
+    /// @notice Renew the reUSD allowance after the registry changes redemption handlers.
+    function approveRedemptionHandler() public onlyOwnerOrManager {
         IERC20(reusd).forceApprove(_redemptionHandler(), type(uint256).max);
     }
 
