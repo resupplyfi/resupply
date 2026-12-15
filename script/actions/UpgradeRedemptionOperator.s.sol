@@ -19,8 +19,6 @@ contract UpgradeRedemptionOperator is SafeHelper, CreateXHelper {
     /// @notice Initial keeper policy. The manager can update it after the upgrade.
     function keeperConfig() public pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
         return IRedemptionOperatorKeeper.KeeperConfig({
-            minNotional: 5000e18,
-            maxNotional: 320_000e18,
             minProfit: 10e18, // crvUSD
             executionGas: 1_500_000,
             maxGasShareBps: 5000 // half the expected profit

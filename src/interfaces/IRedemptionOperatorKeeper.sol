@@ -29,58 +29,31 @@ interface IRedemptionOperatorKeeper {
         GasPriceTooHigh
     }
 
-    /// @notice Search and execution policy shared by every keeper.
-    /// @param minNotional Default minimum stablecoin notional, 18 decimals.
-    /// @param maxNotional Default maximum stablecoin notional, 18 decimals.
+    /// @notice Profit and gas policy shared by both checker calls.
     /// @param minProfit Least expected crvUSD profit worth acting on, and the least a transaction may realize.
     /// @param executionGas Gas units budgeted for one execution when pricing gas.
     /// @param maxGasShareBps Largest share of expected profit that gas may cost. Zero disables the gas cap.
     struct KeeperConfig {
-        uint128 minNotional;
-        uint128 maxNotional;
         uint128 minProfit;
         uint32 executionGas;
         uint16 maxGasShareBps;
     }
 
-    /// @notice Result of one search, with enough detail to explain an empty result.
-    /// @dev `minProfit`, `maxGasPrice` and `sequence` are the values `checker` puts in its payload.
-    /// `pairs` counts pairs with a supported underlying and outstanding debt. `quotes` counts funded
-    /// route quotes across sizes. `previews` counts handler previews; the reverted and usable counts
-    /// separate a market without opportunities from a search that could not see one.
-    struct KeeperStatus {
-        KeeperState state;
-        address pair;
-        uint8 routeId;
-        address loanAsset;
-        uint256 loanAmount;
-        uint256 redeemAmount;
-        uint256 expectedProfit;
-        uint256 minProfit;
-        uint256 maxGasPrice;
-        uint256 sequence;
-        uint256 pairs;
-        uint256 quotes;
-        uint256 previews;
-        uint256 previewsReverted;
-        uint256 previewsUsable;
-    }
-
     function approvedCallers(address caller) external view returns (bool);
 
-    /// @notice Search the configured default range.
-    function checker() external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
-
-    /// @notice Run the default search with caller-selected bounds in 18-decimal units.
-    /// @dev The upper bound can be at most 256 times the lower. Profit and gas policy stay unchanged.
-    function checkerForRange(uint128 minNotional, uint128 maxNotional) external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
+    /// @notice Quote all routes at the nine default sizes.
+    /// @return canExec True when the payload is ready to send.
+    /// @return execPayload Call to send to this contract unchanged.
+    /// @return maxGasPrice Highest effective gas price the payload accepts.
+    /// @return state Why the payload is or is not ready.
+    /// @return incomplete True if any handler preview reverted, even when a quote is ready.
+    /// @return expectedProfit Best quoted crvUSD profit before gas (18 decimals), even if filtered by policy.
+    function checker() external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit);
 
     /// @notice Quote only the requested notionals across all routes, with the same profit and gas policy.
     /// @dev Supply 1 to 16 nonzero sizes in 18-decimal units. Ties prefer the lower route ID, then input order.
-    /// If the provider's read budget is too small, split the list across calls at the same block.
-    function checkerForSizes(uint128[] calldata sizes) external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
-
-    function status() external view returns (KeeperStatus memory);
+    /// To split a search, compare expectedProfit across ready results at the same block and gas price.
+    function checkerForSizes(uint128[] calldata sizes) external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit);
 
     function keeperConfig() external view returns (KeeperConfig memory);
 

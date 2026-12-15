@@ -3,14 +3,12 @@ pragma solidity 0.8.28;
 
 import { Setup } from "test/integration/Setup.sol";
 import { RedemptionOperator } from "src/dao/operators/RedemptionOperator.sol";
-import { IRedemptionOperator } from "src/interfaces/IRedemptionOperator.sol";
-import { IRedemptionOperatorKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
+import { IRedemptionOperatorKeeper as IKeeper } from "src/interfaces/IRedemptionOperatorKeeper.sol";
 import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
 import { IResupplyRegistry } from "src/interfaces/IResupplyRegistry.sol";
 import { IRedemptionHandler } from "src/interfaces/IRedemptionHandler.sol";
 import { IERC4626 } from "src/interfaces/IERC4626.sol";
 import { ICurveExchange } from "src/interfaces/curve/ICurveExchange.sol";
-import { IFrxUsd } from "src/interfaces/frax/IFrxUsd.sol";
 import { IChainlinkOracle } from "src/interfaces/chainlink/IChainlinkOracle.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IERC3156FlashLender } from "@openzeppelin/contracts/interfaces/IERC3156FlashLender.sol";
@@ -19,51 +17,21 @@ import { Options } from "@openzeppelin/foundry-upgrades/Options.sol";
 import { Protocol, Mainnet } from "src/Constants.sol";
 import { RedemptionPairMock, RedemptionVaultMock } from "test/integration/RedemptionOperator.t.sol";
 
-/// @dev reUSD out = 1.02 * dx - dx^2 / depth, so route 1 profit peaks at dx = depth / 100.
-contract ConcaveReusdPoolMock {
-    uint256 public immutable depth;
-
-    constructor(uint256 _depth) {
-        depth = _depth;
-    }
-
-    function get_dy(int128, int128, uint256 dx) external view returns (uint256) {
-        uint256 gross = dx * 102 / 100;
-        uint256 loss = dx * dx / depth;
-        return gross > loss ? gross - loss : 0;
-    }
-}
-
-contract IdentityVaultMock {
+/// @dev Identity deposit and redemption isolate the effect of trade size on the pool quote.
+/// Profit peaks at 700 crvUSD for a 70,000 crvUSD loan, between two default sizes.
+contract KeeperMarketMock {
     function previewDeposit(uint256 assets) external pure returns (uint256) {
         return assets;
     }
-}
 
-/// @dev Charges a per-pair fee that can step up above a redemption size, and reverts for pairs marked as failing.
-contract SearchHandlerMock {
-    struct Fee {
-        uint256 bps;
-        uint256 stepAbove;
-        uint256 stepBps;
+    function get_dy(int128, int128, uint256 dx) external pure returns (uint256) {
+        uint256 gross = dx * 102 / 100;
+        uint256 loss = dx * dx / 7_000_000e18;
+        return gross > loss ? gross - loss : 0;
     }
 
-    mapping(address => bool) public failing;
-    mapping(address => Fee) internal fees;
-
-    function setFailing(address pair) external {
-        failing[pair] = true;
-    }
-
-    function setFee(address pair, uint256 bps, uint256 stepAbove, uint256 stepBps) external {
-        fees[pair] = Fee(bps, stepAbove, stepBps);
-    }
-
-    function previewRedeem(address pair, uint256 amount) external view returns (uint256, uint256, uint256) {
-        require(!failing[pair], "preview failed");
-        Fee memory fee = fees[pair];
-        uint256 bps = fee.stepAbove != 0 && amount > fee.stepAbove ? fee.stepBps : fee.bps;
-        return (amount * (10_000 - bps) / 10_000, amount, 0);
+    function previewRedeem(address, uint256 amount) external pure returns (uint256, uint256, uint256) {
+        return (amount, amount, 0);
     }
 }
 
@@ -79,16 +47,9 @@ contract RedemptionOperatorCheckerTest is Setup {
     uint256 internal constant FORK_BLOCK = 25_726_592;
     uint8 internal constant ROUTE_CRVUSD_TO_CRVUSD = 1;
     uint8 internal constant ROUTE_CRVUSD_TO_FRXUSD = 2;
-    uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
-    // Peak profit of the synthetic pool is 700 crvUSD at 70,000 crvUSD.
-    uint256 internal constant SYNTHETIC_DEPTH = 7_000_000e18;
 
     RedemptionOperator public operator;
-    IRedemptionOperator public keeper;
     address public bot = address(0xB0B);
-
-    event KeeperConfigSet(uint256 minNotional, uint256 maxNotional, uint256 minProfit, uint256 executionGas, uint256 maxGasShareBps);
-    event RedemptionExecuted(address indexed caller, address indexed pair, uint8 indexed routeId, address loanAsset, uint256 loanAmount, uint256 reusdAmount, uint256 profit);
 
     function setUp() public override {
         super.setUp();
@@ -100,7 +61,6 @@ contract RedemptionOperatorCheckerTest is Setup {
         options.unsafeSkipAllChecks = true;
         address proxy = Upgrades.deployUUPSProxy("RedemptionOperator.sol:RedemptionOperator", abi.encodeCall(RedemptionOperator.initialize, (Protocol.DEPLOYER, callers)), options);
         operator = RedemptionOperator(proxy);
-        keeper = IRedemptionOperator(proxy);
 
         vm.prank(address(core));
         registry.setAddress("REDEMPTION_OPERATOR", proxy);
@@ -111,461 +71,300 @@ contract RedemptionOperatorCheckerTest is Setup {
     // Configuration
 
     function test_SetKeeperConfig_StoresConfigAndEmits() public {
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(1e18);
+        IKeeper.KeeperConfig memory config = _config(1e18);
         vm.expectEmit(address(operator));
-        emit KeeperConfigSet(config.minNotional, config.maxNotional, config.minProfit, config.executionGas, config.maxGasShareBps);
+        emit RedemptionOperator.KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps);
         vm.prank(Protocol.DEPLOYER);
-        keeper.setKeeperConfig(config);
-        assertEq(abi.encode(keeper.keeperConfig()), abi.encode(config));
+        operator.setKeeperConfig(config);
+        assertEq(abi.encode(operator.keeperConfig()), abi.encode(config));
 
         // Core, as owner, can also set it.
         config.minProfit = 2e18;
         vm.prank(address(core));
-        keeper.setKeeperConfig(config);
-        assertEq(keeper.keeperConfig().minProfit, 2e18);
+        operator.setKeeperConfig(config);
+        assertEq(operator.keeperConfig().minProfit, 2e18);
     }
 
     function test_SetKeeperConfig_Restricted() public {
         vm.prank(bot);
         vm.expectRevert("!authorized");
-        keeper.setKeeperConfig(_config(1e18));
+        operator.setKeeperConfig(_config(1e18));
     }
 
     function test_SetKeeperConfig_Validates() public {
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(1e18);
         vm.startPrank(Protocol.DEPLOYER);
-
-        config.minNotional = 0;
-        vm.expectRevert("invalid notional range");
-        keeper.setKeeperConfig(config);
-
-        config = _config(1e18);
-        config.maxNotional = config.minNotional - 1;
-        vm.expectRevert("invalid notional range");
-        keeper.setKeeperConfig(config);
-
-        config = _config(1e18);
-        config.maxNotional = config.minNotional * 256 + 1;
-        vm.expectRevert("notional range too wide");
-        keeper.setKeeperConfig(config);
-
-        config = _config(0);
         vm.expectRevert("invalid min profit");
-        keeper.setKeeperConfig(config);
+        operator.setKeeperConfig(_config(0));
 
-        config = _config(1e18);
+        IKeeper.KeeperConfig memory config = _config(1e18);
         config.maxGasShareBps = 10_001;
         vm.expectRevert("invalid gas share");
-        keeper.setKeeperConfig(config);
+        operator.setKeeperConfig(config);
 
         config = _config(1e18);
         config.executionGas = 0;
         vm.expectRevert("invalid execution gas");
-        keeper.setKeeperConfig(config);
+        operator.setKeeperConfig(config);
 
-        // Without a gas cap, execution gas is not needed.
         config.maxGasShareBps = 0;
-        keeper.setKeeperConfig(config);
+        operator.setKeeperConfig(config);
         vm.stopPrank();
     }
 
-    function test_Checker_NotConfigured() public view {
-        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
-        (bool canExec, bytes memory payload, uint256 maxGasPrice, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = keeper.checker();
-        assertFalse(canExec);
+    function test_Checker_RequiresConfiguredPolicy() public view {
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        assertFalse(ready);
         assertEq(payload.length, 0);
-        assertEq(maxGasPrice, 0);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+        assertEq(cap, 0);
+        assertTrue(state == IKeeper.KeeperState.NotConfigured);
         assertFalse(incomplete);
-    }
+        assertEq(profit, 0);
 
-    // Size search
-
-    function test_Search_TriesEverySizeThenRefinesAroundPeak() public {
-        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
-        _configure(_configNoGasCap(1e18));
-        // Every doubling is quoted, including sizes past the peak.
-        vm.expectCall(operator.reusdScrvPool(), abi.encodeCall(ICurveExchange.get_dy, (operator.scrvIndex(), operator.reusdIndexScrv(), 320_000e18)), 1);
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
-        assertEq(current.pair, pair);
-        assertEq(current.routeId, ROUTE_CRVUSD_TO_CRVUSD);
-        assertEq(current.loanAsset, operator.crvUsd());
-        // Sizes 5k to 320k, then 60k and 120k, which do not beat 80k, then 70k and 100k.
-        assertEq(current.quotes, 11);
-        assertEq(current.loanAmount, 70_000e18);
-        assertEq(current.expectedProfit, 700e18);
-    }
-
-    function test_Search_FindsTheHigherOfTwoPeaks() public {
-        // Pair A charges 0.95% up to 6,000 reUSD and 1.95% above. Pair B charges 1.5%. Pair A is best
-        // at 5,000, profit dips at 10,000 where pair B takes over, then rises to pair B's peak near 50,000.
-        SearchHandlerMock handler = new SearchHandlerMock();
-        address[] memory pairs = _mockCrvUsdPairs(21_000_000e18, address(handler), 2);
-        address pairA = pairs[0];
-        address pairB = pairs[1];
-        handler.setFee(pairA, 95, 6000e18, 195);
-        handler.setFee(pairB, 150, 0, 0);
-        _configure(_configNoGasCap(1e18));
-
-        (address firstPair, uint256 atFirstSize,,,,) = keeper.isProfitable(5000e18);
-        (, uint256 atSecondSize,,,,) = keeper.isProfitable(10_000e18);
-        assertEq(firstPair, pairA);
-        assertApproxEqAbs(atFirstSize, 50.37e18, 0.01e18);
-        assertLt(atSecondSize, atFirstSize, "profit dips after the first size");
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(current.pair, pairB);
-        assertEq(current.loanAmount, 50_000e18);
-        assertApproxEqAbs(current.expectedProfit, 117.74e18, 0.01e18);
-    }
-
-    function test_Search_ContinuesPastSizesBelowThePairMinimum() public {
-        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
-        config.minNotional = 50e18;
-        config.maxNotional = 10_000e18;
-        _configure(config);
-
-        // The first size buys about 51 reUSD, below the pair's 100 reUSD minimum.
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(current.pair, pair);
-        assertEq(current.loanAmount, 10_000e18);
-        assertApproxEqAbs(current.expectedProfit, 185.71e18, 0.01e18);
-    }
-
-    function test_Search_TriesEverySizeWhenNoneIsProfitable() public {
-        // At 5,000 crvUSD the pool returns 4,850 reUSD. From 160,000 it returns nothing.
-        _mockSinglePair(1e23);
-        _configure(_configNoGasCap(1e18));
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
-        assertEq(current.pairs, 1);
-        assertEq(current.quotes, 5);
-        assertEq(current.previews, 5);
-        assertEq(current.previewsUsable, 5);
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = keeper.checker();
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
-        assertFalse(incomplete);
-    }
-
-    function test_Search_StopsAtMaxNotional() public {
-        _mockSinglePair(SYNTHETIC_DEPTH * 100);
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
-        config.maxNotional = 30_000e18;
-        _configure(config);
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        // 5k, 10k, 20k, 30k, then 25k and 27.5k below the best.
-        assertEq(current.quotes, 6);
-        assertEq(current.loanAmount, 30_000e18);
-    }
-
-    function test_Search_SkipsPairsWithoutDebtAndRetriesFailedPairs() public {
-        SearchHandlerMock handler = new SearchHandlerMock();
-        address[] memory pairs = _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(handler), 3);
-        address empty = pairs[0];
-        address failing = pairs[1];
-        address healthy = pairs[2];
-        vm.mockCall(empty, abi.encodeCall(IResupplyPair.totalBorrow, ()), abi.encode(uint128(0), uint128(0)));
-        handler.setFailing(failing);
-        _configure(_configNoGasCap(1e18));
-        vm.expectCall(address(handler), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, empty), 0);
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(current.pair, healthy);
-        assertEq(current.pairs, 2);
-        assertEq(current.quotes, 11);
-        // A failure at one size does not rule the pair out at another.
-        assertEq(current.previewsReverted, current.quotes);
-        assertEq(current.previewsUsable, current.quotes);
-
-        // A healthy quote stays executable, and the search is flagged as incomplete.
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = keeper.checker();
-        assertTrue(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
-        assertTrue(incomplete);
-
-        uint128[] memory sizes = new uint128[](1);
-        sizes[0] = 70_000e18;
-        (canExec,,,, incomplete) = keeper.checkerForSizes(sizes);
-        assertTrue(canExec);
-        assertTrue(incomplete);
-    }
-
-    function test_Search_FailedWhenEveryPreviewReverts() public {
-        SearchHandlerMock handler = new SearchHandlerMock();
-        address[] memory pairs = _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(handler), 1);
-        handler.setFailing(pairs[0]);
-        _configure(_configNoGasCap(1e18));
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.SearchFailed));
-        assertGt(current.previews, 0);
-        assertEq(current.previewsReverted, current.previews);
-        assertEq(current.previewsUsable, 0);
-
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = keeper.checker();
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.SearchFailed));
-        assertTrue(incomplete);
-    }
-
-    function test_Search_RevertsWhenAPreviewRunsOutOfGas() public {
-        _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(new GasBurningHandlerMock()), 1);
-        _configure(_configNoGasCap(1e18));
-
-        // Counting the preview as reverted would hide that the call needed more gas. Forge's default
-        // gas allowance is effectively unlimited, so give the call an RPC-sized limit.
-        vm.expectRevert("out of gas");
-        keeper.checker{ gas: 50_000_000 }();
-    }
-
-    function test_Checker_RevertsWithTooLittleGas() public {
-        _configure(_config(1e15));
-        (bool success,) = address(operator).staticcall{ gas: 5_000_000 }(abi.encodeCall(IRedemptionOperatorKeeper.checker, ()));
-        assertFalse(success);
-    }
-
-    function test_Search_QuotesEveryRouteIndependently() public {
-        // Real frxUSD pairs and funding, with a crvUSD loan route that buys far more frxUSD than usual.
-        _onlyFrxUsdPairs();
-        _configure(_configNoGasCap(1e15));
-        bytes memory swap = abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
-        vm.mockCall(operator.crvUsdFrxUsdPool(), swap, abi.encode(6000e18));
-        // The USDC route is available and still quoted.
-        vm.expectCall(operator.frxUsdCustodian(), abi.encodeWithSelector(IERC4626.previewDeposit.selector));
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertTrue(current.pair != address(0));
-        assertEq(current.routeId, ROUTE_CRVUSD_TO_FRXUSD);
-        assertEq(current.loanAmount, 5000e18);
-    }
-
-    function test_Search_MatchesLegacyGridOnFork() public {
-        _configure(_configNoGasCap(1e15));
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-
-        uint256 gridBest;
-        for (uint256 size = 5000; size <= 80_000; size += 5000) {
-            (, uint256 profit,,,,) = keeper.isProfitable(size * 1e18);
-            if (profit > gridBest) gridBest = profit;
-        }
-        assertGt(gridBest, 0, "fork block has an opportunity");
-        assertGe(current.expectedProfit, gridBest * 98 / 100, "search within 2% of the legacy grid");
-
-        // The chosen quote reproduces exactly through the legacy single-size path.
-        uint256 notional = current.routeId == ROUTE_USDC_TO_FRXUSD ? current.loanAmount * 1e12 : current.loanAmount;
-        (address pair, uint256 expectedProfit, uint256 redeemAmount, uint8 routeId,,) = keeper.isProfitable(notional);
-        assertEq(routeId, current.routeId);
-        assertEq(pair, current.pair);
-        assertEq(expectedProfit, current.expectedProfit);
-        assertEq(redeemAmount, current.redeemAmount);
-    }
-
-    // Per-call size selection
-
-    function test_CustomSearch_RequiresConfiguredPolicy() public view {
         uint128[] memory sizes = new uint128[](1);
         sizes[0] = 10_000e18;
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checkerForRange(5000e18, 10_000e18);
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
-        (canExec,,, state,) = keeper.checkerForSizes(sizes);
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+        (ready,,, state,,) = operator.checkerForSizes(sizes);
+        assertFalse(ready);
+        assertTrue(state == IKeeper.KeeperState.NotConfigured);
     }
 
-    function test_CustomSearch_ValidatesInput() public {
-        vm.expectRevert("invalid notional range");
-        keeper.checkerForRange(2e18, 1e18);
-        vm.expectRevert("notional range too wide");
-        keeper.checkerForRange(1e18, 257e18);
-        vm.expectRevert("invalid size count");
-        keeper.checkerForSizes(new uint128[](0));
-        vm.expectRevert("invalid size count");
-        keeper.checkerForSizes(new uint128[](17));
-        vm.expectRevert("invalid size");
-        keeper.checkerForSizes(new uint128[](1));
-    }
+    // Size selection
 
-    function test_CustomSearch_ExactSizesAndRangeLeaveDefaultsIntact() public {
-        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
-        config.maxNotional = 20_000e18;
-        _configure(config);
+    function test_Checker_QuotesAllNineDefaultsAndSelectsTheBest() public {
+        address pair = _mockMarket(1)[0];
+        _configure(_configNoGasCap(1e18));
+        uint128[9] memory sizes = [uint128(5000e18), 7500e18, 12_500e18, 20_000e18, 30_000e18, 50_000e18, 80_000e18, 160_000e18, 320_000e18];
+        for (uint256 i = 0; i < sizes.length; i++) {
+            vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (sizes[i])), 1);
+        }
 
-        // An explicit list searches only its own sizes. The range can refine toward the 70k optimum.
-        uint128[] memory sizes = new uint128[](2);
-        sizes[0] = 80_000e18;
-        sizes[1] = 20_000e18;
-        (bool canExec, bytes memory payload, uint256 cap,, bool incomplete) = keeper.checkerForSizes(sizes);
-        assertTrue(canExec);
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        assertTrue(ready);
+        assertTrue(state == IKeeper.KeeperState.Ready);
         assertFalse(incomplete);
-        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (pair, 1, 80_000e18, 1e18, cap, 0)));
-        (canExec, payload,,,) = keeper.checkerForRange(20_000e18, 160_000e18);
-        assertTrue(canExec);
-        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (pair, 1, 70_000e18, 1e18, cap, 0)));
-        assertEq(keeper.status().loanAmount, 20_000e18);
-        assertEq(abi.encode(keeper.keeperConfig()), abi.encode(config));
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 1e18, cap, 0)));
+        assertApproxEqAbs(profit, 685.71e18, 0.01e18);
     }
 
-    function test_CustomSearch_SharesProfitAndGasChecks() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
+    function test_CheckerForSizes_QuotesOnlySuppliedSizesWithoutChangingDefaults() public {
+        address pair = _mockMarket(1)[0];
+        _configure(_configNoGasCap(1e18));
+        // Unsorted inputs, including a size below the pair's minimum.
+        uint128[] memory sizes = new uint128[](3);
+        sizes[0] = 20_000e18;
+        sizes[1] = 50e18;
+        sizes[2] = 30_000e18;
+        (bool ready, bytes memory payload, uint256 cap,, bool incomplete, uint256 profit) = operator.checkerForSizes(sizes);
+        assertTrue(ready);
+        assertFalse(incomplete);
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 30_000e18, 1e18, cap, 0)));
+
+        sizes[1] = 70_000e18;
+        (,,,,, uint256 customProfit) = operator.checkerForSizes(sizes);
+        (,,,,, uint256 defaultProfit) = operator.checker();
+        assertEq(customProfit, 700e18);
+        assertGt(defaultProfit, profit);
+        assertLt(defaultProfit, customProfit);
+    }
+
+    function test_CheckerForSizes_ValidatesInput() public {
+        vm.expectRevert("invalid size count");
+        operator.checkerForSizes(new uint128[](0));
+        vm.expectRevert("invalid size count");
+        operator.checkerForSizes(new uint128[](17));
+        vm.expectRevert("invalid size");
+        operator.checkerForSizes(new uint128[](1));
+    }
+
+    function test_CheckerForSizes_SharesProfitAndGasChecks() public {
+        _mockMarket(1);
         _configure(_config(690e18));
         _mockEthUsd(2000e8, block.timestamp);
         uint128[] memory sizes = new uint128[](1);
         sizes[0] = 10_000e18;
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checkerForSizes(sizes);
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
+        (bool ready,,, IKeeper.KeeperState state,, uint256 profit) = operator.checkerForSizes(sizes);
+        assertFalse(ready);
+        assertTrue(state == IKeeper.KeeperState.BelowMinProfit);
+        assertGt(profit, 0);
+
+        sizes[0] = 70_000e18;
         vm.txGasPrice(0);
-        (canExec,,, state,) = keeper.checkerForRange(70_000e18, 70_000e18);
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
+        (ready,,, state,, profit) = operator.checkerForSizes(sizes);
+        assertFalse(ready);
+        assertTrue(state == IKeeper.KeeperState.GasPriceNotSet);
+        assertEq(profit, 700e18);
     }
 
-    function test_CustomSearch_MatchesDefaultPayloadOnFork() public {
-        _configure(_config(1e15));
-        IRedemptionOperatorKeeper.KeeperStatus memory quote = keeper.status();
-        uint128[] memory sizes = new uint128[](1);
-        sizes[0] = uint128(quote.routeId == ROUTE_USDC_TO_FRXUSD ? quote.loanAmount * 1e12 : quote.loanAmount);
-        (bool canExec, bytes memory payload, uint256 cap,,) = keeper.checkerForSizes(sizes);
-        assertTrue(canExec);
-        assertEq(cap, quote.maxGasPrice);
-        (, bytes memory defaultPayload,,,) = keeper.checker();
-        assertEq(payload, defaultPayload);
-        (, bytes memory rangePayload,,,) = keeper.checkerForRange(sizes[0], sizes[0]);
-        assertEq(payload, rangePayload);
-    }
+    // Search coverage
 
-    function test_CustomSearch_LegacyGridFitsReadBudget() public {
-        _configure(_config(1e15));
-        uint128[] memory sizes = new uint128[](16);
-        for (uint128 i = 0; i < sizes.length; i++) {
-            sizes[i] = (i + 1) * 5000e18;
-        }
-        uint256 beforeGas = gasleft();
-        (bool canExec,,,,) = keeper.checkerForSizes{ gas: 50_000_000 }(sizes);
-        uint256 used = beforeGas - gasleft();
-        assertTrue(canExec);
-        emit log_named_uint("16-size checker gas", used);
-        assertLt(used, 50_000_000);
-    }
-
-    // Policy
-
-    function test_Status_BelowMinProfit() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
-        _configure(_configNoGasCap(1_000_000e18));
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
-        assertGt(current.expectedProfit, 0);
-        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checker();
-        assertFalse(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
-    }
-
-    function test_Status_GasCapFromExpectedProfit() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
-        _configure(_config(1e18));
-        _mockEthUsd(2000e8, block.timestamp);
-
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        // Half the expected profit, in ETH at $2,000, spread over 1.5M gas.
-        uint256 gasBudget = current.expectedProfit / 2;
-        assertEq(current.minProfit, gasBudget, "realized profit must cover the gas budget");
-        assertEq(current.maxGasPrice, gasBudget * 1e8 / 2000e8 / 1_500_000);
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
-
-        // The read's gas price is what `execute` checks.
-        vm.txGasPrice(current.maxGasPrice);
-        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
-        vm.txGasPrice(current.maxGasPrice + 1);
-        (bool canExec, bytes memory payload, uint256 maxGasPrice, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checker();
-        assertFalse(canExec);
-        assertEq(payload.length, 0);
-        assertEq(maxGasPrice, current.maxGasPrice);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceTooHigh));
-    }
-
-    function test_Status_GasPriceNotSet() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
-        _configure(_config(1e18));
-        _mockEthUsd(2000e8, block.timestamp);
-
-        // `eth_call` without fee fields runs at a zero gas price.
-        vm.txGasPrice(0);
-        (bool canExec, bytes memory payload, uint256 maxGasPrice, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checker();
-        assertFalse(canExec);
-        assertEq(payload.length, 0);
-        assertGt(maxGasPrice, 0);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
-
-        // Without a gas cap, the read's gas price does not matter.
+    function test_Checker_SkipsEmptyPairsAndKeepsHealthyQuotes() public {
+        address[] memory pairs = _mockMarket(3);
+        address handler = registry.redemptionHandler();
+        vm.mockCall(pairs[0], abi.encodeCall(IResupplyPair.totalBorrow, ()), abi.encode(uint128(0), uint128(0)));
+        vm.expectCall(handler, abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, pairs[0]), 0);
+        bytes memory failing = abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, pairs[1]);
+        vm.mockCallRevert(handler, failing, "");
+        vm.expectCall(handler, failing, 9);
         _configure(_configNoGasCap(1e18));
-        (canExec,,, state,) = keeper.checker();
-        assertTrue(canExec);
-        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
+
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state, bool incomplete,) = operator.checker();
+        assertTrue(ready);
+        assertTrue(state == IKeeper.KeeperState.Ready);
+        assertTrue(incomplete);
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pairs[2], ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 1e18, cap, 0)));
     }
 
-    function test_Status_MinProfitFloorWhenGasBudgetIsSmall() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
-        IRedemptionOperatorKeeper.KeeperConfig memory config = _config(600e18);
-        config.maxGasShareBps = 100;
-        _configure(config);
-        _mockEthUsd(2000e8, block.timestamp);
-        assertEq(keeper.status().minProfit, 600e18);
+    function test_CheckerForSizes_RetriesTheSamePairAfterAFailedPreview() public {
+        address pair = _mockMarket(1)[0];
+        _configure(_configNoGasCap(1e18));
+        uint128[] memory sizes = new uint128[](2);
+        sizes[0] = 80_000e18;
+        sizes[1] = 70_000e18;
+        uint256 amount = ICurveExchange(operator.reusdScrvPool()).get_dy(1, 0, sizes[0]);
+        vm.mockCallRevert(registry.redemptionHandler(), abi.encodeCall(IRedemptionHandler.previewRedeem, (pair, amount)), "");
+
+        (bool ready,,,, bool incomplete, uint256 profit) = operator.checkerForSizes(sizes);
+        assertTrue(ready);
+        assertTrue(incomplete);
+        assertEq(profit, 700e18);
     }
 
-    function test_Status_EthPriceUnavailable() public {
-        _mockSinglePair(SYNTHETIC_DEPTH);
+    function test_Checker_DistinguishesNoProfitFromFailedPreviews() public {
+        _mockMarket(1);
+        _configure(_configNoGasCap(1e18));
+        vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.flashFee.selector), abi.encode(1000e18));
+        (bool ready,,, IKeeper.KeeperState state, bool incomplete, uint256 profit) = operator.checker();
+        assertFalse(ready);
+        assertTrue(state == IKeeper.KeeperState.NoOpportunity);
+        assertFalse(incomplete);
+        assertEq(profit, 0);
+
+        vm.mockCallRevert(registry.redemptionHandler(), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector), "");
+        (ready,,, state, incomplete, profit) = operator.checker();
+        assertFalse(ready);
+        assertTrue(state == IKeeper.KeeperState.SearchFailed);
+        assertTrue(incomplete);
+        assertEq(profit, 0);
+    }
+
+    function test_Checker_RevertsWhenAPreviewRunsOutOfGas() public {
+        _mockMarket(1);
+        vm.etch(registry.redemptionHandler(), address(new GasBurningHandlerMock()).code);
+        _configure(_configNoGasCap(1e18));
+        vm.expectRevert("out of gas");
+        operator.checker{ gas: 50_000_000 }();
+    }
+
+    function test_Checker_RevertsWithTooLittleGas() public {
+        _configure(_config(1e15));
+        (bool success,) = address(operator).staticcall{ gas: 5_000_000 }(abi.encodeCall(IKeeper.checker, ()));
+        assertFalse(success);
+    }
+
+    function test_Checker_QuotesEveryRouteIndependently() public {
+        // Make the crvUSD to frxUSD route win on the fork.
+        _configure(_configNoGasCap(1e15));
+        bytes memory swap = abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
+        vm.mockCall(operator.crvUsdFrxUsdPool(), swap, abi.encode(6000e18));
+        (address pair,,,,,) = operator.isProfitable(5000e18);
+        assertNotEq(pair, address(0));
+
+        // Both other routes must still be quoted.
+        vm.expectCall(operator.sCrvUsd(), abi.encodeCall(IERC4626.previewDeposit, (5000e18)));
+        vm.expectCall(operator.frxUsdCustodian(), abi.encodeCall(IERC4626.previewDeposit, (5000e6)));
+        (bool ready, bytes memory payload, uint256 cap,,,) = operator.checker();
+        assertTrue(ready);
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_FRXUSD, 5000e18, 1e15, cap, 0)));
+    }
+
+    // Profit and gas policy
+
+    function test_Checker_ReportsProfitBelowMinimum() public {
+        _mockMarket(1);
+        _configure(_config(690e18));
+        (, uint256 best,,,,) = operator.isProfitable(80_000e18);
+        (bool ready, bytes memory payload,, IKeeper.KeeperState state,, uint256 profit) = operator.checker();
+        assertFalse(ready);
+        assertEq(payload.length, 0);
+        assertTrue(state == IKeeper.KeeperState.BelowMinProfit);
+        assertGt(profit, 0);
+        assertEq(profit, best);
+    }
+
+    function test_Checker_GasCapFromExpectedProfit() public {
+        address pair = _mockMarket(1)[0];
         _configure(_config(1e18));
+        _mockEthUsd(2000e8, block.timestamp);
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state,, uint256 profit) = operator.checker();
+        assertTrue(ready);
+
+        // The gas budget is also the minimum realized profit when it exceeds the floor.
+        uint256 budget = profit / 2;
+        assertEq(cap, budget * 1e8 / 2000e8 / 1_500_000);
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, budget, cap, 0)));
+
+        vm.txGasPrice(cap);
+        (ready,,,,,) = operator.checker();
+        assertTrue(ready);
+
+        vm.txGasPrice(cap + 1);
+        (ready, payload, cap, state,, profit) = operator.checker();
+        assertFalse(ready);
+        assertEq(payload.length, 0);
+        assertTrue(state == IKeeper.KeeperState.GasPriceTooHigh);
+        assertEq(cap + 1, tx.gasprice);
+        assertEq(profit / 2, budget);
+    }
+
+    function test_Checker_MinProfitFloorWhenGasBudgetIsSmall() public {
+        address pair = _mockMarket(1)[0];
+        _configure(_config(600e18));
+        _mockEthUsd(2000e8, block.timestamp);
+        (, bytes memory payload, uint256 cap,,,) = operator.checker();
+        assertEq(payload, abi.encodeCall(IKeeper.execute, (pair, ROUTE_CRVUSD_TO_CRVUSD, 80_000e18, 600e18, cap, 0)));
+    }
+
+    function test_Checker_RequiresGasPriceAndFreshFeedOnlyWhenCapped() public {
+        _mockMarket(1);
+        _configure(_config(1e18));
+        _mockEthUsd(2000e8, block.timestamp);
+        vm.txGasPrice(0);
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state,,) = operator.checker();
+        assertFalse(ready);
+        assertEq(payload.length, 0);
+        assertGt(cap, 0);
+        assertTrue(state == IKeeper.KeeperState.GasPriceNotSet);
 
         _mockEthUsd(2000e8, block.timestamp - 1 days - 1);
-        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.EthPriceUnavailable));
-
+        _assertPriceUnavailable();
+        _mockEthUsd(2000e8, block.timestamp + 1);
+        _assertPriceUnavailable();
         _mockEthUsd(0, block.timestamp);
-        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.EthPriceUnavailable));
-
+        _assertPriceUnavailable();
         vm.mockCallRevert(operator.ethUsdFeed(), abi.encodeCall(IChainlinkOracle.latestRoundData, ()), "");
-        assertEq(uint8(keeper.status().state), uint8(IRedemptionOperatorKeeper.KeeperState.EthPriceUnavailable));
+        _assertPriceUnavailable();
 
-        // Disabling the cap removes the dependency on the feed.
         _configure(_configNoGasCap(1e18));
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
-        assertEq(current.maxGasPrice, type(uint256).max);
-        assertEq(current.minProfit, 1e18);
+        (ready,, cap, state,,) = operator.checker();
+        assertTrue(ready);
+        assertTrue(state == IKeeper.KeeperState.Ready);
+        assertEq(cap, type(uint256).max);
     }
 
     // Execution
 
     function test_Checker_PayloadExecutesOnFork() public {
         _configure(_config(1e15));
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        vm.txGasPrice(current.maxGasPrice / 2);
-
-        (bool canExec, bytes memory payload, uint256 maxGasPrice,,) = keeper.checker();
-        assertTrue(canExec, "fork block has an opportunity");
-        assertEq(maxGasPrice, current.maxGasPrice);
-        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (current.pair, current.routeId, current.loanAmount, current.minProfit, maxGasPrice, 0)));
+        (bool ready, bytes memory payload, uint256 cap,,, uint256 profit) = operator.checker();
+        assertTrue(ready, "fork block has an opportunity");
+        vm.txGasPrice(cap);
 
         uint256 treasuryBefore = IERC20(operator.crvUsd()).balanceOf(operator.treasury());
-        vm.expectEmit(true, true, true, false, address(operator));
-        emit RedemptionExecuted(bot, current.pair, current.routeId, current.loanAsset, current.loanAmount, current.redeemAmount, 0);
         vm.prank(bot);
         (bool success, bytes memory result) = address(operator).call(payload);
         assertTrue(success, "payload executes");
-
-        uint256 profit = abi.decode(result, (uint256));
-        assertEq(IERC20(operator.crvUsd()).balanceOf(operator.treasury()) - treasuryBefore, profit, "returned profit matches transfer");
-        assertGe(profit, current.minProfit);
-        assertApproxEqRel(profit, current.expectedProfit, 0.01e18);
-        assertEq(keeper.executionCount(), 1);
+        assertEq(abi.decode(result, (uint256)), profit);
+        assertEq(IERC20(operator.crvUsd()).balanceOf(operator.treasury()) - treasuryBefore, profit);
+        assertEq(operator.executionCount(), 1);
 
         // A second keeper sending the same payload fails before borrowing.
         vm.prank(bot);
@@ -578,7 +377,7 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Execute_RejectsGasPriceAboveQuote() public {
         _configure(_config(1e15));
-        (bool canExec, bytes memory payload, uint256 maxGasPrice,,) = keeper.checker();
+        (bool canExec, bytes memory payload, uint256 maxGasPrice,,,) = operator.checker();
         assertTrue(canExec);
 
         vm.txGasPrice(maxGasPrice + 1);
@@ -590,32 +389,53 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Execute_Restricted() public {
         vm.expectRevert("caller !approved");
-        keeper.execute(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, type(uint256).max, 0);
+        operator.execute(address(1), ROUTE_CRVUSD_TO_CRVUSD, 1, 1, type(uint256).max, 0);
     }
 
     function test_Execute_LegacyExecutionAdvancesSequence() public {
         _configure(_config(1e15));
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
-        assertEq(current.sequence, 0);
-        assertTrue(current.pair != address(0));
+        (bool ready, bytes memory payload,,,,) = operator.checker();
+        assertTrue(ready);
+        (address pair,,, uint8 route,, uint256 amount) = operator.isProfitable(5000e18);
+        assertNotEq(pair, address(0));
 
         vm.prank(bot);
-        keeper.executeRedemption(current.pair, current.routeId, current.loanAmount, 0, 1, type(uint256).max);
-        assertEq(keeper.executionCount(), 1);
-        assertEq(keeper.status().sequence, 1);
+        operator.executeRedemption(pair, route, amount, 0, 1, type(uint256).max);
+        assertEq(operator.executionCount(), 1);
 
         vm.prank(bot);
-        vm.expectRevert("stale quote");
-        keeper.execute(current.pair, current.routeId, current.loanAmount, 1, type(uint256).max, 0);
+        (bool success, bytes memory result) = address(operator).call(payload);
+        assertFalse(success);
+        assertEq(result, abi.encodeWithSignature("Error(string)", "stale quote"));
     }
 
-    // Budgets
+    // Fork comparisons and read budgets
+
+    function test_CheckerForSizes_MatchesTheLegacyGridOnFork() public {
+        _configure(_config(1e15));
+        uint128[] memory sizes = new uint128[](16);
+        for (uint128 i = 0; i < sizes.length; i++) {
+            sizes[i] = (i + 1) * 5000e18;
+        }
+        uint256 beforeGas = gasleft();
+        (bool ready,,,,, uint256 profit) = operator.checkerForSizes{ gas: 50_000_000 }(sizes);
+        emit log_named_uint("16-size checker gas", beforeGas - gasleft());
+        assertTrue(ready);
+
+        uint256 best;
+        for (uint256 i = 0; i < sizes.length; i++) {
+            (, uint256 quoted,,,,) = operator.isProfitable(sizes[i]);
+            if (quoted > best) best = quoted;
+        }
+        assertGt(best, 0);
+        assertEq(profit, best);
+    }
 
     function test_Checker_GasOnFork() public {
         _configure(_config(1e15));
         uint256 used = _checkerGas();
         emit log_named_uint("checker gas", used);
-        assertLt(used, 30_000_000);
+        assertLt(used, 20_000_000);
     }
 
     function test_Checker_GasWithTwiceThePairs() public {
@@ -625,7 +445,7 @@ contract RedemptionOperatorCheckerTest is Setup {
             doubled[i] = pairs[i];
             doubled[i + pairs.length] = pairs[i];
         }
-        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(doubled));
+        vm.mockCall(address(registry), abi.encodeCall(IResupplyRegistry.getAllPairAddresses, ()), abi.encode(doubled));
         _configure(_config(1e15));
 
         uint256 used = _checkerGas();
@@ -638,58 +458,50 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function _checkerGas() internal view returns (uint256) {
         uint256 gasBefore = gasleft();
-        keeper.checker{ gas: 50_000_000 }();
+        operator.checker{ gas: 50_000_000 }();
         return gasBefore - gasleft();
     }
 
-    function _config(uint256 minProfit) internal pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
-        return IRedemptionOperatorKeeper.KeeperConfig({ minNotional: 5000e18, maxNotional: 320_000e18, minProfit: uint128(minProfit), executionGas: 1_500_000, maxGasShareBps: 5000 });
+    function _config(uint128 minProfit) internal pure returns (IKeeper.KeeperConfig memory) {
+        return IKeeper.KeeperConfig({ minProfit: minProfit, executionGas: 1_500_000, maxGasShareBps: 5000 });
     }
 
-    function _configNoGasCap(uint256 minProfit) internal pure returns (IRedemptionOperatorKeeper.KeeperConfig memory config) {
+    function _configNoGasCap(uint128 minProfit) internal pure returns (IKeeper.KeeperConfig memory config) {
         config = _config(minProfit);
         config.maxGasShareBps = 0;
     }
 
-    function _configure(IRedemptionOperatorKeeper.KeeperConfig memory config) internal {
+    function _configure(IKeeper.KeeperConfig memory config) internal {
         vm.prank(Protocol.DEPLOYER);
-        keeper.setKeeperConfig(config);
+        operator.setKeeperConfig(config);
     }
 
     function _mockEthUsd(int256 answer, uint256 updatedAt) internal {
         vm.mockCall(operator.ethUsdFeed(), abi.encodeCall(IChainlinkOracle.latestRoundData, ()), abi.encode(uint80(1), answer, updatedAt, updatedAt, uint80(1)));
     }
 
-    function _mockSinglePair(uint256 depth) internal returns (address) {
-        return _mockCrvUsdPairs(depth, address(new SearchHandlerMock()), 1)[0];
+    function _assertPriceUnavailable() internal view {
+        (bool ready, bytes memory payload, uint256 cap, IKeeper.KeeperState state,, uint256 profit) = operator.checker();
+        assertFalse(ready);
+        assertEq(payload.length, 0);
+        assertEq(cap, 0);
+        assertTrue(state == IKeeper.KeeperState.EthPriceUnavailable);
+        assertGt(profit, 0);
     }
 
-    /// @dev Set up crvUSD pairs with a shared pool and disable the frxUSD routes.
-    function _mockCrvUsdPairs(uint256 depth, address handler, uint256 count) internal returns (address[] memory pairs) {
+    function _mockMarket(uint256 count) internal returns (address[] memory pairs) {
+        address market = address(new KeeperMarketMock());
         address vault = address(new RedemptionVaultMock());
         pairs = new address[](count);
         for (uint256 i = 0; i < count; i++) {
             pairs[i] = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, vault));
         }
 
-        vm.etch(operator.sCrvUsd(), address(new IdentityVaultMock()).code);
-        vm.etch(operator.reusdScrvPool(), address(new ConcaveReusdPoolMock(depth)).code);
+        vm.etch(operator.sCrvUsd(), market.code);
+        vm.etch(operator.reusdScrvPool(), market.code);
         vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.flashFee.selector), abi.encode(0));
         vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.maxFlashLoan.selector), abi.encode(type(uint256).max));
-        vm.mockCall(operator.frxUsd(), abi.encodeCall(IFrxUsd.isPaused, ()), abi.encode(true));
-        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.redemptionHandler.selector), abi.encode(handler));
-        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
-    }
-
-    function _onlyFrxUsdPairs() internal {
-        address[] memory all = registry.getAllPairAddresses();
-        uint256 count;
-        for (uint256 i = 0; i < all.length; i++) {
-            if (IResupplyPair(all[i]).underlying() == Mainnet.FRXUSD_ERC20) all[count++] = all[i];
-        }
-        assembly {
-            mstore(all, count)
-        }
-        vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(all));
+        vm.mockCall(address(registry), abi.encodeCall(IResupplyRegistry.redemptionHandler, ()), abi.encode(market));
+        vm.mockCall(address(registry), abi.encodeCall(IResupplyRegistry.getAllPairAddresses, ()), abi.encode(pairs));
     }
 }

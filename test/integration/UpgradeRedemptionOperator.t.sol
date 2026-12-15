@@ -31,18 +31,19 @@ contract UpgradeRedemptionOperatorTest is Test {
         assertEq(abi.encode(operator.keeperConfig()), abi.encode(script.keeperConfig()));
         assertEq(operator.executionCount(), 0);
 
-        // Every keeper size should return a quote, including a valid empty result.
+        // The legacy single-size reads must still succeed at the incident block.
         for (uint256 size = 5000; size <= 80_000; size += 5000) {
             operator.isProfitable(size * 1e18);
         }
 
         // At this block some legacy previews revert, but the remaining quotes are unprofitable.
         vm.txGasPrice(1 gwei);
-        (bool canExec, bytes memory payload,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = operator.checker();
+        (bool canExec, bytes memory payload,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete, uint256 expectedProfit) = operator.checker();
         assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
         assertTrue(incomplete);
         assertFalse(canExec);
         assertEq(payload.length, 0);
+        assertEq(expectedProfit, 0);
 
         vm.expectRevert("unexpected implementation");
         script.run();

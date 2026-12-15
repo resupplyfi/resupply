@@ -48,32 +48,31 @@ forge script script/actions/DeployRouterSwappers.s.sol:DeployRouterSwappers \
 
 ## Redemption keeper
 
-After the upgrade, quote and execute on the same mainnet operator proxy. Run `forge build` to generate the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol). Anyone can read quotes. Check `operator.approvedCallers(signerAddress)` once at startup.
+After the upgrade, use the same mainnet proxy for quotes and execution. Run `forge build` for the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol). Anyone can read quotes. Check `operator.approvedCallers(signerAddress)` once at startup.
 
-With ethers v5, start with `checker()` once per block. Set `gasPrice` to the expected effective fee in wei, including the tip. All sizes use 18 decimals, including USDC-funded routes.
+Call `checker()` once per block. In this ethers v5 example, `gasPrice` is the expected effective price in wei, including `tip`.
 
 ```js
-const { Contract, utils } = require("ethers")
+const { Contract } = require("ethers")
 const { abi } = require("./out/IRedemptionOperatorKeeper.sol/IRedemptionOperatorKeeper.json")
 const operator = new Contract("0x3F7C15d053Ab332D194D0040815E466d34387E40", abi, provider)
-const wad = utils.parseEther
 
 const quote = await operator.checker({ gasPrice })
-// Adaptive search between custom bounds
-// const quote = await operator.checkerForRange(wad("5000"), wad("80000"), { gasPrice })
-// Exact sizes, up to 16 per call
-// const quote = await operator.checkerForSizes([wad("5000"), wad("12500")], { gasPrice })
+console.log(quote.state, quote.incomplete, quote.expectedProfit.toString())
+if (quote.canExec) {
+    await signer.sendTransaction({
+        to: operator.address,
+        data: quote.execPayload,
+        maxFeePerGas: gasPrice,
+        maxPriorityFeePerGas: tip
+    })
+}
 ```
 
-All three reads share the same profit and gas policy. Use `eth_call` for discovery and estimate gas only for execution. Log `quote.state` and `quote.incomplete` separately. A partial search can still return a usable quote.
-
-- **Send** `quote.execPayload` unchanged to `operator.address` from the approved signer only when `quote.canExec` is true. Keep `maxFeePerGas` at or below `quote.maxGasPrice` and refresh stale quotes.
-- **Alert** on `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6). Log and retry failed RPC calls.
-- **Skip** when there is no opportunity, profit is below the minimum or gas exceeds the cap.
-
-A default `checker()` read can use about 20M gas, above the 16,777,216 gas limit for a single transaction (EIP-7825). Reth and Geth allow `eth_call` above that limit, up to their 50M default cap. If your provider applies the transaction limit to reads, split the default range across `checkerForRange` calls, such as 5,000–40,000 and 40,000–320,000. Each half used at most 15.2M gas in mainnet replays. Split a size list that exceeds the limit across `checkerForSizes` calls.
-
-Make split reads with the same `blockTag` and `gasPrice`. Simulate each ready payload from the approved signer at that block. Compare the returned crvUSD profits and send only one payload. A successful execution invalidates the other quotes.
+- Send the payload unchanged. `maxGasPrice` is the fee ceiling. Estimate gas only for execution and refresh stale quotes.
+- `incomplete` means at least one preview reverted. Healthy quotes remain usable. Alert on failed reads, `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6).
+- The default sizes are 5,000, 7,500, 12,500, 20,000, 30,000, 50,000, 80,000, 160,000 and 320,000. Use `operator.checkerForSizes(sizes, { gasPrice })` for 1–16 custom amounts. All sizes use 18 decimals, including USDC-funded routes.
+- If your provider limits reads, split the sizes across calls with the same `blockTag` and `gasPrice`. Compare `expectedProfit` (crvUSD before gas, 18 decimals) across ready quotes and send only the best one. A successful execution invalidates the rest.
 
 ## Security
 
