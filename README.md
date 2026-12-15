@@ -71,7 +71,9 @@ All three reads share the same profit and gas policy. Use `eth_call` for discove
 - **Alert** on `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6). Log and retry failed RPC calls.
 - **Skip** when there is no opportunity, profit is below the minimum or gas exceeds the cap.
 
-If a list exceeds your provider’s read limit, split it across `checkerForSizes` calls with the same `blockTag` and `gasPrice`. Simulate each ready payload from the approved signer at that block. Compare the returned crvUSD profits and send only one payload. A successful execution invalidates the other quotes.
+A default `checker()` read can use about 20M gas, above the 16,777,216 gas limit for a single transaction (EIP-7825). Reth and Geth allow `eth_call` above that limit, up to their 50M default cap. If your provider applies the transaction limit to reads, split the default range across `checkerForRange` calls, such as 5,000–40,000 and 40,000–320,000. Each half used at most 15.2M gas in mainnet replays. Split a size list that exceeds the limit across `checkerForSizes` calls.
+
+Make split reads with the same `blockTag` and `gasPrice`. Simulate each ready payload from the approved signer at that block. Compare the returned crvUSD profits and send only one payload. A successful execution invalidates the other quotes.
 
 ## Security
 
