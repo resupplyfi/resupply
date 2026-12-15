@@ -28,11 +28,6 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     uint8 internal constant ROUTE_CRVUSD_TO_FRXUSD = 2;
     uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
 
-    // Search lanes group pairs by underlying. Funding is shared by every pair in a lane.
-    uint8 internal constant LANE_NONE = 0;
-    uint8 internal constant LANE_CRVUSD = 1;
-    uint8 internal constant LANE_FRXUSD = 2;
-
     uint256 internal constant USDC_WAD_SCALE = 1e12;
     uint256 internal constant BPS = 10_000;
     uint256 internal constant MAX_DOUBLINGS = 8;
@@ -70,18 +65,14 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     struct Candidate {
         address pair;
-        uint8 lane;
+        address underlying;
         uint256 minimumRedemption;
-        // Smallest reUSD amount the pair is known unable to take in this search.
-        uint256 unusableFrom;
         uint256 maxShares;
         bool maxSharesLoaded;
     }
 
     struct Search {
         address handler;
-        // Skip a pair at amounts it is known unable to take. Only the size search sets this.
-        bool prune;
         Candidate[] candidates;
         uint256 crvUsdPairs;
         uint256 frxUsdPairs;
@@ -250,14 +241,21 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     }
 
     /// @notice Finds the best redemption across pairs, routes and sizes, and returns a ready-to-send transaction.
-    /// @dev Send `execPayload` to this contract with `maxFeePerGas` no higher than `maxGasPrice`.
-    function checker() external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice) {
+    /// @dev Call with a gas price; see `IRedemptionOperatorKeeper`.
+    /// @return canExec True when `execPayload` is ready to send.
+    /// @return execPayload Call to send to this contract unchanged.
+    /// @return maxGasPrice Highest effective gas price the payload accepts.
+    /// @return state Why the payload is or is not ready.
+    /// @return incomplete True when at least one preview reverted, so a pair was not quoted at some size.
+    function checker() external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
         KeeperStatus memory current = _status();
         maxGasPrice = current.maxGasPrice;
-        if (current.state != KeeperState.Ready) return (false, "", maxGasPrice);
-
-        execPayload = abi.encodeCall(this.execute, (current.pair, current.routeId, current.loanAmount, current.minProfit, maxGasPrice, current.sequence));
-        return (true, execPayload, maxGasPrice);
+        state = current.state;
+        incomplete = current.previewsReverted != 0;
+        if (state == KeeperState.Ready) {
+            canExec = true;
+            execPayload = abi.encodeCall(this.execute, (current.pair, current.routeId, current.loanAmount, current.minProfit, maxGasPrice, current.sequence));
+        }
     }
 
     /// @notice Runs the `checker` search and reports the best quote, why it is or is not ready, and search coverage.
@@ -274,11 +272,11 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
 
         Search memory search = _loadSearch();
-        search.prune = true;
-        BestQuote memory best = _searchLane(search, LANE_CRVUSD, config);
-        // Ties go to the crvUSD lane, which holds the lowest route ID.
-        BestQuote memory frxUsdBest = _searchLane(search, LANE_FRXUSD, config);
-        if (frxUsdBest.expectedProfit > best.expectedProfit) best = frxUsdBest;
+        BestQuote memory best;
+        // Ties go to the lower route ID.
+        for (uint8 routeId = ROUTE_CRVUSD_TO_CRVUSD; routeId <= ROUTE_USDC_TO_FRXUSD; routeId++) {
+            best = _better(best, _searchRoute(search, routeId, config));
+        }
 
         current.pair = best.pair;
         current.routeId = best.routeId;
@@ -293,7 +291,8 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         current.previewsUsable = search.previewsUsable;
 
         if (best.pair == address(0)) {
-            current.state = KeeperState.NoOpportunity;
+            // No preview was usable and at least one reverted, so the search could not see the market.
+            current.state = search.previewsReverted != 0 && search.previewsUsable == 0 ? KeeperState.SearchFailed : KeeperState.NoOpportunity;
             return current;
         }
         if (best.expectedProfit < config.minProfit) {
@@ -301,22 +300,25 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             return current;
         }
 
-        // Gas may cost at most `maxGasShareBps` of expected profit, and the realized
-        // profit must cover that much gas, so an execution never loses money to gas.
+        // Gas may cost up to `maxGasShareBps` of expected profit, and the realized profit must be at
+        // least that budget. Execution then covers its gas at the configured gas units and ETH price,
+        // with crvUSD at one dollar.
         uint256 gasBudget = best.expectedProfit * config.maxGasShareBps / BPS;
         current.minProfit = gasBudget > config.minProfit ? gasBudget : config.minProfit;
         if (config.maxGasShareBps == 0) {
             current.maxGasPrice = type(uint256).max;
-        } else {
-            (bool priced, uint256 ethUsd) = _ethUsdPrice();
-            if (!priced) {
-                current.state = KeeperState.GasPriceUnavailable;
-                return current;
-            }
-            // crvUSD is treated as one dollar.
-            current.maxGasPrice = gasBudget * ETH_USD_SCALE / ethUsd / config.executionGas;
+            return current;
         }
-        current.state = block.basefee > current.maxGasPrice ? KeeperState.GasPriceTooHigh : KeeperState.Ready;
+
+        (bool priced, uint256 ethUsd) = _ethUsdPrice();
+        if (!priced) {
+            current.state = KeeperState.EthPriceUnavailable;
+            return current;
+        }
+        current.maxGasPrice = gasBudget * ETH_USD_SCALE / ethUsd / config.executionGas;
+        // `eth_call` without a gas price runs at a zero gas price and a zero base fee.
+        if (tx.gasprice == 0) current.state = KeeperState.GasPriceNotSet;
+        else if (tx.gasprice > current.maxGasPrice) current.state = KeeperState.GasPriceTooHigh;
     }
 
     function _ethUsdPrice() internal view returns (bool priced, uint256 price) {
@@ -336,8 +338,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         for (uint256 i = 0; i < pairs.length; i++) {
             IResupplyPair pair = IResupplyPair(pairs[i]);
             address underlying = pair.underlying();
-            uint8 lane = underlying == crvUsd ? LANE_CRVUSD : underlying == frxUsd ? LANE_FRXUSD : LANE_NONE;
-            if (lane == LANE_NONE) continue;
+            if (underlying != crvUsd && underlying != frxUsd) continue;
 
             // A pair without debt cannot be redeemed at any size.
             (uint128 borrowed,) = pair.totalBorrow();
@@ -345,33 +346,35 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
             Candidate memory candidate = search.candidates[i];
             candidate.pair = pairs[i];
-            candidate.lane = lane;
+            candidate.underlying = underlying;
             candidate.minimumRedemption = pair.minimumRedemption();
-            candidate.unusableFrom = type(uint256).max;
-            if (lane == LANE_CRVUSD) search.crvUsdPairs++;
+            if (underlying == crvUsd) search.crvUsdPairs++;
             else search.frxUsdPairs++;
         }
     }
 
-    /// @dev Profit rises with size until pool depth, fees or pair capacity take over, then falls.
-    /// Doubles the size while profit rises, then narrows the bracket around the best size.
-    function _searchLane(Search memory search, uint8 lane, KeeperConfig memory config) internal view returns (BestQuote memory best) {
-        if ((lane == LANE_CRVUSD ? search.crvUsdPairs : search.frxUsdPairs) == 0) return best;
+    /// @dev Approximates the most profitable size for one route. Quotes every doubling from
+    /// `minNotional` to `maxNotional`, then narrows twice around the best of them. Profit can peak
+    /// more than once, because a pair's fee steps up with redemption size and the best pair changes
+    /// with size, so the coarse pass never stops early.
+    function _searchRoute(Search memory search, uint8 routeId, KeeperConfig memory config) internal view returns (BestQuote memory best) {
+        (,, address underlying) = _routeConfiguration(routeId);
+        if ((underlying == crvUsd ? search.crvUsdPairs : search.frxUsdPairs) == 0) return best;
 
-        uint256 size = config.minNotional;
         uint256 bestSize;
         uint256 lowerSize;
         uint256 upperSize;
-        for (uint256 i = 0; i <= MAX_DOUBLINGS; i++) {
-            BestQuote memory quote = _quoteLane(search, lane, size);
-            if (quote.expectedProfit <= best.expectedProfit) {
+        uint256 previousSize;
+        uint256 size = config.minNotional;
+        while (true) {
+            BestQuote memory quote = _quoteRoute(search, routeId, size);
+            if (quote.expectedProfit > best.expectedProfit) {
+                (best, bestSize, lowerSize, upperSize) = (quote, size, previousSize, 0);
+            } else if (bestSize != 0 && bestSize == previousSize) {
                 upperSize = size;
-                break;
             }
-            lowerSize = bestSize;
-            best = quote;
-            bestSize = size;
             if (size == config.maxNotional) break;
+            previousSize = size;
             size = size * 2 < config.maxNotional ? size * 2 : config.maxNotional;
         }
         if (best.pair == address(0)) return best;
@@ -381,8 +384,8 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             uint256 above = upperSize == 0 ? 0 : (bestSize + upperSize) / 2;
             BestQuote memory belowQuote;
             BestQuote memory aboveQuote;
-            if (below != 0) belowQuote = _quoteLane(search, lane, below);
-            if (above != 0) aboveQuote = _quoteLane(search, lane, above);
+            if (below != 0) belowQuote = _quoteRoute(search, routeId, below);
+            if (above != 0) aboveQuote = _quoteRoute(search, routeId, above);
 
             if (belowQuote.expectedProfit > best.expectedProfit && belowQuote.expectedProfit >= aboveQuote.expectedProfit) {
                 (upperSize, bestSize, best) = (bestSize, below, belowQuote);
@@ -399,26 +402,18 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         return candidate.expectedProfit > current.expectedProfit ? candidate : current;
     }
 
-    /// @dev Quotes the best pair in a lane at one size.
-    function _quoteLane(Search memory search, uint8 lane, uint256 notionalWad) internal view returns (BestQuote memory) {
-        if (lane == LANE_CRVUSD) return _quoteRoute(search, lane, _quoteFunding(ROUTE_CRVUSD_TO_CRVUSD, notionalWad));
-
-        // Minting frxUSD with USDC avoids a round trip through the crvUSD/frxUSD pool.
-        FundingQuote memory funding = _quoteFunding(ROUTE_USDC_TO_FRXUSD, notionalWad);
-        if (!funding.available) funding = _quoteFunding(ROUTE_CRVUSD_TO_FRXUSD, notionalWad);
-        return _quoteRoute(search, lane, funding);
-    }
-
-    /// @dev Quotes the best pair in a lane for one funding quote.
-    function _quoteRoute(Search memory search, uint8 lane, FundingQuote memory funding) internal view returns (BestQuote memory quote) {
+    /// @dev Quotes the best pair for one route at one stablecoin notional. `isProfitable` and `checker` share it.
+    function _quoteRoute(Search memory search, uint8 routeId, uint256 notionalWad) internal view returns (BestQuote memory quote) {
+        FundingQuote memory funding = _quoteFunding(routeId, notionalWad);
         if (!funding.available) return quote;
         search.quotes++;
 
+        (,, address underlying) = _routeConfiguration(routeId);
         address bestPair;
         uint256 bestUnderlying;
         for (uint256 i = 0; i < search.candidates.length; i++) {
             Candidate memory candidate = search.candidates[i];
-            if (candidate.lane != lane) continue;
+            if (candidate.underlying != underlying) continue;
 
             // Every pair shares the funding, so the largest output is the most profitable.
             uint256 underlyingAmount = _previewCandidate(search, candidate, funding.redeemAmount);
@@ -431,32 +426,28 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
         uint256 profit = _quoteProfit(funding, bestUnderlying);
         if (profit == 0) return quote;
-        return BestQuote({ pair: bestPair, expectedProfit: profit, redeemAmount: funding.redeemAmount, routeId: funding.routeId, loanAsset: _loanAsset(funding.routeId), loanAmount: funding.loanAmount });
+        return BestQuote({ pair: bestPair, expectedProfit: profit, redeemAmount: funding.redeemAmount, routeId: routeId, loanAsset: _loanAsset(routeId), loanAmount: funding.loanAmount });
     }
 
     /// @dev Returns the underlying a pair would pay for `redeemAmount`, or zero if it cannot take it.
-    /// A pair that cannot take an amount cannot take a larger one, so later sizes skip it.
     function _previewCandidate(Search memory search, Candidate memory candidate, uint256 redeemAmount) internal view returns (uint256) {
-        if (redeemAmount < candidate.minimumRedemption || redeemAmount >= candidate.unusableFrom) return 0;
+        if (redeemAmount < candidate.minimumRedemption) return 0;
 
         search.previews++;
-        // Legacy vaults can revert on low liquidity. Skip only this pair.
+        // Legacy vaults can revert on low liquidity. Skip only this pair at this size.
         try IRedemptionHandler(search.handler).previewRedeem(candidate.pair, redeemAmount) returns (uint256 underlyingAmount, uint256 collateralShares, uint256) {
-            if (underlyingAmount != 0) {
-                if (!candidate.maxSharesLoaded) {
-                    candidate.maxShares = _maxRedeemableCollateral(candidate.pair, IResupplyPair(candidate.pair));
-                    candidate.maxSharesLoaded = true;
-                }
-                if (collateralShares <= candidate.maxShares) {
-                    search.previewsUsable++;
-                    return underlyingAmount;
-                }
+            if (underlyingAmount == 0) return 0;
+            if (!candidate.maxSharesLoaded) {
+                candidate.maxShares = _maxRedeemableCollateral(candidate.pair, IResupplyPair(candidate.pair));
+                candidate.maxSharesLoaded = true;
             }
+            if (collateralShares > candidate.maxShares) return 0;
+            search.previewsUsable++;
+            return underlyingAmount;
         } catch {
             search.previewsReverted++;
+            return 0;
         }
-        if (search.prune) candidate.unusableFrom = redeemAmount;
-        return 0;
     }
 
     /// @notice Returns the most profitable pair and route among successful previews.
@@ -465,10 +456,11 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         if (notionalWad == 0) return (address(0), 0, 0, ROUTE_NONE, address(0), 0);
 
         Search memory search = _loadSearch();
+        BestQuote memory best;
         // Ties go to the lower route ID, then to the earlier registry pair.
-        BestQuote memory best = _quoteRoute(search, LANE_CRVUSD, _quoteFunding(ROUTE_CRVUSD_TO_CRVUSD, notionalWad));
-        best = _better(best, _quoteRoute(search, LANE_FRXUSD, _quoteFunding(ROUTE_CRVUSD_TO_FRXUSD, notionalWad)));
-        best = _better(best, _quoteRoute(search, LANE_FRXUSD, _quoteFunding(ROUTE_USDC_TO_FRXUSD, notionalWad)));
+        for (uint8 route = ROUTE_CRVUSD_TO_CRVUSD; route <= ROUTE_USDC_TO_FRXUSD; route++) {
+            best = _better(best, _quoteRoute(search, route, notionalWad));
+        }
 
         return (best.pair, best.expectedProfit, best.redeemAmount, best.routeId, best.loanAsset, best.loanAmount);
     }

@@ -36,12 +36,15 @@ contract UpgradeRedemptionOperatorTest is Test {
             operator.isProfitable(size * 1e18);
         }
 
-        // The single-call search covers the same block.
+        // The single-call search covers the same block. Keepers read it with a gas price.
+        vm.txGasPrice(1 gwei);
         IRedemptionOperatorKeeper.KeeperStatus memory current = operator.status();
         assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+        assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.SearchFailed));
+        assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
         assertGt(current.pairs, 0);
         assertGt(current.quotes, 0);
-        (bool canExec, bytes memory payload,) = operator.checker();
+        (bool canExec, bytes memory payload,,,) = operator.checker();
         assertEq(canExec, current.state == IRedemptionOperatorKeeper.KeeperState.Ready);
         assertEq(payload.length != 0, canExec);
 

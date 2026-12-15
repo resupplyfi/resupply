@@ -2,17 +2,36 @@
 pragma solidity 0.8.28;
 
 /// @notice Keeper-facing ABI for redemption discovery and execution.
-/// @dev New keepers need only `checker`: when it returns true, send `execPayload` to this
-/// contract with `maxFeePerGas` no higher than `maxGasPrice`. The payload's target function
-/// may change across upgrades without any keeper change.
+/// @dev Keeper integration:
+/// 1. At startup, confirm `approvedCallers(signer)` on the operator.
+/// 2. Each block, `eth_call` `checker()` with `gasPrice` (or `maxFeePerGas`) set to the fee the
+///    transaction would pay, at least the next block's base fee. Leave `from` unset, because clients
+///    check the sender's balance against that price. Without a gas price, clients simulate a zero base
+///    fee, so `checker` returns `GasPriceNotSet`.
+/// 3. When `canExec` is true, send `execPayload` unchanged to the operator, with `maxFeePerGas` no
+///    higher than `maxGasPrice`. Estimate the gas limit: `KeeperConfig.executionGas` prices gas and
+///    is not a limit. A payload is for immediate use; it fails once another execution lands.
+/// 4. Record `incomplete`. It is routine when a legacy vault lacks liquidity for a large size. Alert
+///    on `SearchFailed`, `EthPriceUnavailable`, `GasPriceNotSet`, `NotConfigured` or a failed call.
+/// The payload's target function may change across upgrades without any keeper change.
 interface IRedemptionOperatorKeeper {
     enum KeeperState {
+        // `execPayload` is ready to send.
         Ready,
+        // `setKeeperConfig` has not been called.
         NotConfigured,
+        // No pair, route and size returned a profit.
         NoOpportunity,
+        // No preview was usable, and at least one reverted.
+        SearchFailed,
+        // The best quote is below `KeeperConfig.minProfit`.
         BelowMinProfit,
-        GasPriceTooHigh,
-        GasPriceUnavailable
+        // The ETH/USD feed failed or is stale, so the gas cap cannot be priced.
+        EthPriceUnavailable,
+        // The call carried no gas price, so the gas cap cannot be checked.
+        GasPriceNotSet,
+        // The call's gas price is above `maxGasPrice`.
+        GasPriceTooHigh
     }
 
     /// @notice Search and execution policy shared by every keeper.
@@ -52,7 +71,7 @@ interface IRedemptionOperatorKeeper {
         uint256 previewsUsable;
     }
 
-    function checker() external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice);
+    function checker() external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
 
     function status() external view returns (KeeperStatus memory);
 
