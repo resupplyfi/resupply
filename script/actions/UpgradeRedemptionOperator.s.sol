@@ -24,8 +24,6 @@ function initialKeeperConfig() pure returns (IRedemptionOperatorKeeper.KeeperCon
     sizes[7] = 240_000e18;
     return IRedemptionOperatorKeeper.KeeperConfig({
         minProfit: 5e18, // crvUSD
-        executionGas: 1_600_000, // pricing assumption
-        maxGasShareBps: 5000, // half the expected profit
         sizes: sizes
     });
 }

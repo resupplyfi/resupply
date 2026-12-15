@@ -6,8 +6,6 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IERC3156FlashBorrower } from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
 import { IERC3156FlashLender } from "@openzeppelin/contracts/interfaces/IERC3156FlashLender.sol";
-import { TransientSlot } from "@openzeppelin/contracts/utils/TransientSlot.sol";
-import { IChainlinkOracle } from "src/interfaces/chainlink/IChainlinkOracle.sol";
 import { IConvexStaking } from "src/interfaces/convex/IConvexStaking.sol";
 import { ICurveExchange } from "src/interfaces/curve/ICurveExchange.sol";
 import { IERC4626 } from "src/interfaces/IERC4626.sol";
@@ -21,19 +19,14 @@ import { BaseUpgradeableOperator } from "src/dao/operators/BaseUpgradeableOperat
 
 contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeable, IERC3156FlashBorrower, IMorphoFlashLoanCallback, IRedemptionOperatorKeeper {
     using SafeERC20 for IERC20;
-    using TransientSlot for *;
 
     uint8 internal constant ROUTE_CRVUSD_TO_CRVUSD = 1;
     uint8 internal constant ROUTE_CRVUSD_TO_FRXUSD = 2;
     uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
 
     uint256 internal constant USDC_WAD_SCALE = 1e12;
-    uint256 internal constant BPS = 10_000;
     uint256 internal constant MAX_DEFAULT_SIZES = 9;
     uint256 internal constant MAX_CUSTOM_SIZES = 16;
-    uint256 internal constant ETH_USD_SCALE = 1e8;
-    uint256 internal constant ETH_USD_MAX_AGE = 1 days;
-    bytes32 private constant LAST_PROFIT_SLOT = keccak256("resupply.RedemptionOperator.lastProfit");
 
     struct CallbackData {
         address caller;
@@ -93,7 +86,6 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     address public constant reusdSfrxPool = 0xed785Af60bEd688baa8990cD5c4166221599A441;
     address public constant frxusdSfrxusdPool = 0xF292eB6c5dcb693Eaaf392D0562a01C3710E5978;
     address public constant crvUsdFrxUsdPool = 0x13e12BB0E6A2f1A3d6901a59a9d585e89A6243e1;
-    address public constant ethUsdFeed = 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419;
 
     // Token indices
     int128 public constant scrvIndex = 1;
@@ -114,7 +106,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     event CallerApproved(address indexed account, bool status);
     event ManagerSet(address indexed manager);
-    event KeeperConfigSet(uint256 minProfit, uint256 executionGas, uint256 maxGasShareBps, uint128[] sizes);
+    event KeeperConfigSet(uint256 minProfit, uint128[] sizes);
     event Swept(address indexed token, address indexed to, uint256 amount);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -169,15 +161,13 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         emit CallerApproved(_caller, _status);
     }
 
-    /// @notice Set the default grid and the profit and gas policy for both checker calls.
+    /// @notice Set the default grid and the minimum profit for both checker calls.
     function setKeeperConfig(KeeperConfig calldata config) external onlyOwnerOrManager {
         _validateSizes(config.sizes, MAX_DEFAULT_SIZES);
         require(config.minProfit != 0, "invalid min profit");
-        require(config.maxGasShareBps <= BPS, "invalid gas share");
-        require(config.maxGasShareBps == 0 || config.executionGas != 0, "invalid execution gas");
 
         _keeperConfig = config;
-        emit KeeperConfigSet(config.minProfit, config.executionGas, config.maxGasShareBps, config.sizes);
+        emit KeeperConfigSet(config.minProfit, config.sizes);
     }
 
     function keeperConfig() external view override returns (KeeperConfig memory) {
@@ -185,10 +175,9 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function execute(address pair, uint8 routeId, uint256 loanAmount, uint256 minProfit, uint256 maxGasPrice, uint256 sequence) external override onlyApproved nonReentrant returns (uint256 profit) {
+    function execute(address pair, uint8 routeId, uint256 loanAmount, uint256 minProfit, uint256 sequence) external override onlyApproved nonReentrant {
         // Fail cheaply when another execution has already used this quote.
         require(sequence == executionCount, "stale quote");
-        require(tx.gasprice <= maxGasPrice, "gas price too high");
         require(loanAmount != 0, "invalid loan amount");
         require(minProfit != 0, "invalid min profit");
         require(activeCallbackHash == bytes32(0), "execution active");
@@ -206,16 +195,15 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             IMorpho(lender).flashLoan(loanAsset, loanAmount, data);
         }
         require(activeCallbackHash == bytes32(0), "callback not executed");
-        return LAST_PROFIT_SLOT.asUint256().tload();
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function checker() external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
+    function checker() external view override returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
         return _checker(_keeperConfig.sizes);
     }
 
     /// @inheritdoc IRedemptionOperatorKeeper
-    function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
+    function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
         _validateSizes(sizes, MAX_CUSTOM_SIZES);
         return _checker(sizes);
     }
@@ -227,9 +215,9 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
     }
 
-    function _checker(uint128[] memory sizes) internal view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete, uint256 expectedProfit) {
+    function _checker(uint128[] memory sizes) internal view returns (bool canExec, bytes memory execPayload, KeeperState state, bool incomplete, uint256 expectedProfit) {
         KeeperConfig storage config = _keeperConfig;
-        if (config.minProfit == 0) return (false, "", 0, KeeperState.NotConfigured, false, 0);
+        if (config.minProfit == 0) return (false, "", KeeperState.NotConfigured, false, 0);
 
         Search memory search = _loadSearch();
         BestQuote memory best;
@@ -249,33 +237,9 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         } else if (expectedProfit < config.minProfit) {
             state = KeeperState.BelowMinProfit;
         } else {
-            // Require enough realized profit to cover the gas budget, assuming $1 per crvUSD.
-            uint256 gasBudget = expectedProfit * config.maxGasShareBps / BPS;
-            uint256 minProfit = gasBudget > config.minProfit ? gasBudget : config.minProfit;
-            (state, maxGasPrice) = _gasPolicy(config, gasBudget);
-            if (state == KeeperState.Ready) {
-                canExec = true;
-                execPayload = abi.encodeCall(this.execute, (best.pair, best.routeId, best.loanAmount, minProfit, maxGasPrice, executionCount));
-            }
-        }
-    }
-
-    function _gasPolicy(KeeperConfig storage config, uint256 gasBudget) internal view returns (KeeperState, uint256) {
-        if (config.maxGasShareBps == 0) return (KeeperState.Ready, type(uint256).max);
-        (bool priced, uint256 ethUsd) = _ethUsdPrice();
-        if (!priced) return (KeeperState.EthPriceUnavailable, 0);
-        uint256 cap = gasBudget * ETH_USD_SCALE / ethUsd / config.executionGas;
-        if (tx.gasprice == 0) return (KeeperState.GasPriceNotSet, cap);
-        if (tx.gasprice > cap) return (KeeperState.GasPriceTooHigh, cap);
-        return (KeeperState.Ready, cap);
-    }
-
-    function _ethUsdPrice() internal view returns (bool priced, uint256 price) {
-        try IChainlinkOracle(ethUsdFeed).latestRoundData() returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80) {
-            if (answer <= 0 || updatedAt > block.timestamp || block.timestamp - updatedAt > ETH_USD_MAX_AGE) return (false, 0);
-            return (true, uint256(answer));
-        } catch {
-            return (false, 0);
+            state = KeeperState.Ready;
+            canExec = true;
+            execPayload = abi.encodeCall(this.execute, (best.pair, best.routeId, best.loanAmount, config.minProfit, executionCount));
         }
     }
 
@@ -465,7 +429,6 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
 
         executionCount++;
-        LAST_PROFIT_SLOT.asUint256().tstore(profit);
         IERC20(crvUsd).safeTransfer(treasury, profit);
         emit RedemptionExecuted(data.caller, data.pair, data.routeId, loanAsset, data.loanAmount, reusdOut, profit);
     }

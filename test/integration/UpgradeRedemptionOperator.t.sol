@@ -33,8 +33,7 @@ contract UpgradeRedemptionOperatorTest is Test {
         assertEq(operator.executionCount(), 0);
 
         // At this block some legacy previews revert, but the remaining quotes are unprofitable.
-        vm.txGasPrice(1 gwei);
-        (bool canExec, bytes memory payload,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete, uint256 expectedProfit) = operator.checker();
+        (bool canExec, bytes memory payload, IRedemptionOperatorKeeper.KeeperState state, bool incomplete, uint256 expectedProfit) = operator.checker();
         assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
         assertTrue(incomplete);
         assertFalse(canExec);
@@ -49,8 +48,7 @@ contract UpgradeRedemptionOperatorTest is Test {
         vm.createSelectFork(vm.envString("MAINNET_URL"), 26_566_870);
         new UpgradeRedemptionOperator().run();
         IRedemptionOperator operator = IRedemptionOperator(Protocol.OPERATOR_REDEMPTION_PROXY);
-        vm.txGasPrice(532_089_390); // Effective price of the next block's redemption.
-        (bool ready, bytes memory payload,,, bool incomplete, uint256 profit) = operator.checker();
+        (bool ready, bytes memory payload,, bool incomplete, uint256 profit) = operator.checker();
         assertTrue(ready);
         assertTrue(incomplete);
         assertGe(profit, 5e18);
@@ -58,9 +56,8 @@ contract UpgradeRedemptionOperatorTest is Test {
 
         uint256 beforeBalance = IERC20(Mainnet.CRVUSD_ERC20).balanceOf(Protocol.TREASURY);
         vm.prank(0x051C42Ee7A529410a10E5Ec11B9E9b8bA7cbb795);
-        (bool success, bytes memory result) = address(operator).call(payload);
+        (bool success,) = address(operator).call(payload);
         assertTrue(success);
-        assertEq(abi.decode(result, (uint256)), profit);
         assertEq(IERC20(Mainnet.CRVUSD_ERC20).balanceOf(Protocol.TREASURY) - beforeBalance, profit);
     }
 
@@ -73,7 +70,6 @@ contract UpgradeRedemptionOperatorTest is Test {
         vm.cool(proxy);
         vm.cool(implementation);
         vm.cool(Protocol.REGISTRY);
-        vm.txGasPrice(block.basefee + 100_000);
 
         // Reserve intrinsic gas for the call and its four-byte selector.
         bytes memory query = abi.encodeCall(IRedemptionOperatorKeeper.checker, ());
