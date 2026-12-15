@@ -46,6 +46,29 @@ forge script script/actions/DeployRouterSwappers.s.sol:DeployRouterSwappers \
   --account <foundry-keystore-account>
 ```
 
+## Redemption keeper
+
+After the checker upgrade, use the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol) at the mainnet operator proxy. Run `forge build` to generate the ABI. Check `operator.approvedCallers(signerAddress)` once at startup. Anyone can read quotes.
+
+With ethers v5, choose one read per block. Set `gasPrice` to the expected effective fee in wei, including the tip. All sizes use 18 decimals, including USDC-funded routes.
+
+```js
+const { Contract, utils } = require("ethers")
+const { abi } = require("./out/IRedemptionOperatorKeeper.sol/IRedemptionOperatorKeeper.json")
+const operator = new Contract("0x3F7C15d053Ab332D194D0040815E466d34387E40", abi, provider)
+const wad = utils.parseEther
+
+const quote = await operator.checker({ gasPrice })
+// Adaptive search between custom bounds
+// const quote = await operator.checkerForRange(wad("5000"), wad("80000"), { gasPrice })
+// Exact sizes, up to 16 per call
+// const quote = await operator.checkerForSizes([wad("5000"), wad("12500")], { gasPrice })
+```
+
+Record `quote.state` and `quote.incomplete`. A partial search can still return an executable quote. Treat a failed read as an error and retry. Use `eth_call` for discovery and estimate gas only for the returned transaction.
+
+When `quote.canExec` is true, send `quote.execPayload` unchanged to `operator.address` from the approved signer. Keep `maxFeePerGas` at or below `quote.maxGasPrice` and refresh the quote if it becomes stale. All three reads share the configured profit and gas policy.
+
 ## Security
 
 ### Audits

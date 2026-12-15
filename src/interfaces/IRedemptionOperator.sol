@@ -13,6 +13,5 @@ interface IRedemptionOperator is IRedemptionOperatorKeeper {
     function sweep(address token, address to, uint256 amount) external;
     function approveRH() external;
 
-    function approvedCallers(address caller) external view returns (bool);
     function manager() external view returns (address);
 }

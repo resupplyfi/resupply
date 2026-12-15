@@ -918,6 +918,10 @@ contract RedemptionOperatorTest is Setup {
         // OpenZeppelin validates every build-info shard, so CI runs this with an isolated output directory.
         if (!vm.envOr("RUN_STORAGE_LAYOUT_VALIDATION", false)) vm.skip(true);
 
+        // This isolated job compiles the implementation with the production optimizer settings.
+        uint256 size = Upgrades.getImplementationAddress(address(redemptionOperator)).code.length;
+        assertLe(size, 24_576, "implementation exceeds EIP-170");
+
         Options memory options;
         options.referenceContract = STORAGE_REFERENCE;
         Upgrades.validateUpgrade("RedemptionOperator.sol:RedemptionOperator", options);

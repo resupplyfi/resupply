@@ -299,6 +299,12 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertTrue(canExec);
         assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.Ready));
         assertTrue(incomplete);
+
+        uint128[] memory sizes = new uint128[](1);
+        sizes[0] = 70_000e18;
+        (canExec,,,, incomplete) = keeper.checkerForSizes(sizes);
+        assertTrue(canExec);
+        assertTrue(incomplete);
     }
 
     function test_Search_FailedWhenEveryPreviewReverts() public {
@@ -370,6 +376,100 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertEq(pair, current.pair);
         assertEq(expectedProfit, current.expectedProfit);
         assertEq(redeemAmount, current.redeemAmount);
+    }
+
+    // Per-call size selection
+
+    function test_CustomSearch_RequiresConfiguredPolicy() public view {
+        uint128[] memory sizes = new uint128[](1);
+        sizes[0] = 10_000e18;
+        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checkerForRange(5000e18, 10_000e18);
+        assertFalse(canExec);
+        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+        (canExec,,, state,) = keeper.checkerForSizes(sizes);
+        assertFalse(canExec);
+        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
+    }
+
+    function test_CustomSearch_ValidatesInput() public {
+        vm.expectRevert("invalid notional range");
+        keeper.checkerForRange(2e18, 1e18);
+        vm.expectRevert("notional range too wide");
+        keeper.checkerForRange(1e18, 257e18);
+        vm.expectRevert("invalid size count");
+        keeper.checkerForSizes(new uint128[](0));
+        vm.expectRevert("invalid size count");
+        keeper.checkerForSizes(new uint128[](17));
+        vm.expectRevert("invalid size");
+        keeper.checkerForSizes(new uint128[](1));
+    }
+
+    function test_CustomSearch_ExactSizesAndRangeLeaveDefaultsIntact() public {
+        address pair = _syntheticLane(SYNTHETIC_DEPTH);
+        IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
+        config.maxNotional = 20_000e18;
+        _configure(config);
+
+        // An explicit list searches only its own sizes. The range can refine toward the 70k optimum.
+        uint128[] memory sizes = new uint128[](2);
+        sizes[0] = 80_000e18;
+        sizes[1] = 20_000e18;
+        (bool canExec, bytes memory payload, uint256 cap,, bool incomplete) = keeper.checkerForSizes(sizes);
+        assertTrue(canExec);
+        assertFalse(incomplete);
+        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (pair, 1, 80_000e18, 1e18, cap, 0)));
+        (canExec, payload,,,) = keeper.checkerForRange(20_000e18, 160_000e18);
+        assertTrue(canExec);
+        assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (pair, 1, 70_000e18, 1e18, cap, 0)));
+        assertEq(keeper.status().loanAmount, 20_000e18);
+        assertEq(abi.encode(keeper.keeperConfig()), abi.encode(config));
+    }
+
+    function test_CustomSearch_SharesProfitAndGasChecks() public {
+        _syntheticLane(SYNTHETIC_DEPTH);
+        _configure(_config(690e18));
+        _mockEthUsd(2000e8, block.timestamp);
+        uint128[] memory sizes = new uint128[](1);
+        sizes[0] = 10_000e18;
+        (bool canExec,,, IRedemptionOperatorKeeper.KeeperState state,) = keeper.checkerForSizes(sizes);
+        assertFalse(canExec);
+        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
+        vm.txGasPrice(0);
+        (canExec,,, state,) = keeper.checkerForRange(70_000e18, 70_000e18);
+        assertFalse(canExec);
+        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
+    }
+
+    function test_CustomSearch_ExecutesSameQuoteOnFork() public {
+        _configure(_config(1e15));
+        IRedemptionOperatorKeeper.KeeperStatus memory quote = keeper.status();
+        uint128[] memory sizes = new uint128[](1);
+        sizes[0] = uint128(quote.routeId == ROUTE_USDC_TO_FRXUSD ? quote.loanAmount * 1e12 : quote.loanAmount);
+        (bool canExec, bytes memory payload, uint256 cap,,) = keeper.checkerForSizes(sizes);
+        assertTrue(canExec);
+        assertEq(cap, quote.maxGasPrice);
+        (, bytes memory defaultPayload,,,) = keeper.checker();
+        assertEq(payload, defaultPayload);
+        (, bytes memory rangePayload,,,) = keeper.checkerForRange(sizes[0], sizes[0]);
+        assertEq(payload, rangePayload);
+
+        vm.prank(bot);
+        (bool success, bytes memory result) = address(operator).call(payload);
+        assertTrue(success);
+        assertGe(abi.decode(result, (uint256)), quote.minProfit);
+        assertEq(keeper.executionCount(), 1);
+    }
+
+    function test_CustomSearch_LegacyGridFitsReadBudget() public {
+        _configure(_config(1e15));
+        uint128[] memory sizes = new uint128[](16);
+        for (uint128 i = 0; i < sizes.length; i++) sizes[i] = (i + 1) * 5000e18;
+        uint256 beforeGas = gasleft();
+        (bool canExec,,,,) = keeper.checkerForSizes{ gas: 50_000_000 }(sizes);
+        uint256 used = beforeGas - gasleft();
+        assertTrue(canExec);
+        emit log_named_uint("16-size checker gas", used);
+        assertLt(used, 50_000_000);
     }
 
     // Policy
@@ -527,12 +627,6 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     // Budgets
 
-    function test_Implementation_FitsContractSizeLimit() public view {
-        // Forge tests do not enforce EIP-170, and this suite compiles with the production settings.
-        uint256 size = Upgrades.getImplementationAddress(address(operator)).code.length;
-        assertLe(size, 24_576, "implementation exceeds EIP-170");
-    }
-
     function test_Checker_GasOnFork() public {
         _configure(_config(1e15));
         uint256 used = _checkerGas();
@@ -560,7 +654,7 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function _checkerGas() internal view returns (uint256) {
         uint256 gasBefore = gasleft();
-        keeper.checker();
+        keeper.checker{ gas: 50_000_000 }();
         return gasBefore - gasleft();
     }
 

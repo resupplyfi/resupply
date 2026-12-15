@@ -31,6 +31,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     uint256 internal constant USDC_WAD_SCALE = 1e12;
     uint256 internal constant BPS = 10_000;
     uint256 internal constant MAX_DOUBLINGS = 8;
+    uint256 internal constant MAX_CUSTOM_SIZES = 16;
     uint256 internal constant REFINE_ROUNDS = 2;
     uint256 internal constant ETH_USD_SCALE = 1e8;
     uint256 internal constant ETH_USD_MAX_AGE = 1 days;
@@ -112,7 +113,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     int128 public constant crvUsdIndexFrxPool = 1;
     int128 public constant frxUsdIndexFrxPool = 0;
 
-    mapping(address => bool) public approvedCallers;
+    mapping(address => bool) public override approvedCallers;
     address public manager;
     bytes32 private activeCallbackHash;
     KeeperConfig private _keeperConfig;
@@ -177,16 +178,20 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         emit CallerApproved(_caller, _status);
     }
 
-    /// @notice Sets the search range and execution policy that `checker` applies for every keeper.
+    /// @notice Set the default search range and the profit and gas policy shared by all checker calls.
     function setKeeperConfig(KeeperConfig calldata config) external onlyOwnerOrManager {
-        require(config.minNotional != 0 && config.maxNotional >= config.minNotional, "invalid notional range");
-        require(config.maxNotional <= uint256(config.minNotional) << MAX_DOUBLINGS, "notional range too wide");
+        _validateRange(config.minNotional, config.maxNotional);
         require(config.minProfit != 0, "invalid min profit");
         require(config.maxGasShareBps <= BPS, "invalid gas share");
         require(config.maxGasShareBps == 0 || config.executionGas != 0, "invalid execution gas");
 
         _keeperConfig = config;
         emit KeeperConfigSet(config.minNotional, config.maxNotional, config.minProfit, config.executionGas, config.maxGasShareBps);
+    }
+
+    function _validateRange(uint128 minNotional, uint128 maxNotional) internal pure {
+        require(minNotional != 0 && maxNotional >= minNotional, "invalid notional range");
+        require(maxNotional <= uint256(minNotional) << MAX_DOUBLINGS, "notional range too wide");
     }
 
     function keeperConfig() external view override returns (KeeperConfig memory) {
@@ -248,7 +253,26 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     /// @return state Why the payload is or is not ready.
     /// @return incomplete True when at least one preview reverted, so a pair was not quoted at some size.
     function checker() external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
-        KeeperStatus memory current = _status();
+        return _checker(_status(_keeperConfig, new uint128[](0)));
+    }
+
+    /// @inheritdoc IRedemptionOperatorKeeper
+    function checkerForRange(uint128 minNotional, uint128 maxNotional) external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
+        _validateRange(minNotional, maxNotional);
+        KeeperConfig memory config = _keeperConfig;
+        config.minNotional = minNotional;
+        config.maxNotional = maxNotional;
+        return _checker(_status(config, new uint128[](0)));
+    }
+
+    /// @inheritdoc IRedemptionOperatorKeeper
+    function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
+        require(sizes.length != 0 && sizes.length <= MAX_CUSTOM_SIZES, "invalid size count");
+        for (uint256 i = 0; i < sizes.length; i++) require(sizes[i] != 0, "invalid size");
+        return _checker(_status(_keeperConfig, sizes));
+    }
+
+    function _checker(KeeperStatus memory current) internal view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
         maxGasPrice = current.maxGasPrice;
         state = current.state;
         incomplete = current.previewsReverted != 0;
@@ -260,13 +284,13 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
 
     /// @notice Runs the `checker` search and reports the best quote, why it is or is not ready, and search coverage.
     function status() external view override returns (KeeperStatus memory) {
-        return _status();
+        return _status(_keeperConfig, new uint128[](0));
     }
 
-    function _status() internal view returns (KeeperStatus memory current) {
-        KeeperConfig memory config = _keeperConfig;
+    function _status(KeeperConfig memory config, uint128[] memory sizes) internal view returns (KeeperStatus memory current) {
         current.sequence = executionCount;
-        if (config.minNotional == 0) {
+        // Only the stored policy supplies minProfit, even when a caller selects a custom range.
+        if (config.minProfit == 0) {
             current.state = KeeperState.NotConfigured;
             return current;
         }
@@ -275,7 +299,7 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         BestQuote memory best;
         // Ties go to the lower route ID.
         for (uint8 routeId = ROUTE_CRVUSD_TO_CRVUSD; routeId <= ROUTE_USDC_TO_FRXUSD; routeId++) {
-            best = _better(best, _searchRoute(search, routeId, config));
+            best = _better(best, _searchRoute(search, routeId, config, sizes));
         }
 
         current.pair = best.pair;
@@ -353,13 +377,20 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
         }
     }
 
-    /// @dev Approximates the most profitable size for one route. Quotes every doubling from
+    /// @dev An explicit list is exhaustive. Otherwise, the default search quotes every doubling from
     /// `minNotional` to `maxNotional`, then narrows twice around the best of them. Profit can peak
     /// more than once, because a pair's fee steps up with redemption size and the best pair changes
     /// with size, so the coarse pass never stops early.
-    function _searchRoute(Search memory search, uint8 routeId, KeeperConfig memory config) internal view returns (BestQuote memory best) {
+    function _searchRoute(Search memory search, uint8 routeId, KeeperConfig memory config, uint128[] memory sizes) internal view returns (BestQuote memory best) {
         (,, address underlying) = _routeConfiguration(routeId);
         if ((underlying == crvUsd ? search.crvUsdPairs : search.frxUsdPairs) == 0) return best;
+
+        if (sizes.length != 0) {
+            for (uint256 i = 0; i < sizes.length; i++) {
+                best = _better(best, _quoteRoute(search, routeId, sizes[i]));
+            }
+            return best;
+        }
 
         uint256 bestSize;
         uint256 lowerSize;
@@ -446,8 +477,8 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
             search.previewsUsable++;
             return underlyingAmount;
         } catch {
-            // A preview that ran out of gas leaves at most 1/64 of the gas it started with. Fail the
-            // whole call, so a low gas limit cannot pass for a reverted preview.
+            // Reject a direct call that exhausted its gas. Failures further down the call chain
+            // may still return gas through the handler and count as an incomplete search.
             require(gasleft() > gasBefore / 64, "out of gas");
             search.previewsReverted++;
             return 0;

@@ -2,19 +2,13 @@
 pragma solidity 0.8.28;
 
 /// @notice Keeper-facing ABI for redemption discovery and execution.
-/// @dev Keeper integration:
-/// 1. At startup, confirm `approvedCallers(signer)` on the operator.
-/// 2. Each block, `eth_call` `checker()` with `gasPrice` (or `maxFeePerGas`) set to the fee the
-///    transaction would pay, at least the next block's base fee. Leave `from` unset, because clients
-///    check the sender's balance against that price. Without a gas price, clients simulate a zero base
-///    fee, so `checker` returns `GasPriceNotSet`. Leave the gas limit at the client's cap (50M by
-///    default); with too little gas the call reverts with "out of gas" rather than search partially.
-/// 3. When `canExec` is true, send `execPayload` unchanged to the operator, with `maxFeePerGas` no
-///    higher than `maxGasPrice`. Estimate the gas limit: `KeeperConfig.executionGas` prices gas and
-///    is not a limit. A payload is for immediate use; it fails once another execution lands.
-/// 4. Record `incomplete`. It is routine when a legacy vault lacks liquidity for a large size. Alert
-///    on `SearchFailed`, `EthPriceUnavailable`, `GasPriceNotSet`, `NotConfigured` or a failed call.
-/// The payload's target function may change across upgrades without any keeper change.
+/// @dev Confirm `approvedCallers(signer)` once at startup. Each block, use `eth_call` with `gasPrice`
+/// set to the expected effective price including the tip. A fee cap alone does not specify this price.
+/// Use the provider's full read allowance and omit `from`. Only estimate gas for the returned payload.
+/// When `canExec` is true, send `execPayload` unchanged to this operator with `maxFeePerGas` no higher
+/// than `maxGasPrice`. Refresh stale quotes. The configured execution gas is a pricing assumption.
+/// Record `incomplete` even when a quote is usable. Alert on failed reads, `SearchFailed`,
+/// `EthPriceUnavailable`, `GasPriceNotSet` or `NotConfigured`.
 interface IRedemptionOperatorKeeper {
     enum KeeperState {
         // `execPayload` is ready to send.
@@ -36,8 +30,8 @@ interface IRedemptionOperatorKeeper {
     }
 
     /// @notice Search and execution policy shared by every keeper.
-    /// @param minNotional Smallest stablecoin notional searched, 18 decimals.
-    /// @param maxNotional Largest stablecoin notional searched, 18 decimals.
+    /// @param minNotional Default minimum stablecoin notional, 18 decimals.
+    /// @param maxNotional Default maximum stablecoin notional, 18 decimals.
     /// @param minProfit Least expected crvUSD profit worth acting on, and the least a transaction may realize.
     /// @param executionGas Gas units budgeted for one execution when pricing gas.
     /// @param maxGasShareBps Largest share of expected profit that gas may cost. Zero disables the gas cap.
@@ -72,7 +66,19 @@ interface IRedemptionOperatorKeeper {
         uint256 previewsUsable;
     }
 
+    function approvedCallers(address caller) external view returns (bool);
+
+    /// @notice Search the configured default range.
     function checker() external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
+
+    /// @notice Run the default search with caller-selected bounds in 18-decimal units.
+    /// @dev The upper bound can be at most 256 times the lower. Profit and gas policy stay unchanged.
+    function checkerForRange(uint128 minNotional, uint128 maxNotional) external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
+
+    /// @notice Quote only the requested notionals across all routes, with the same profit and gas policy.
+    /// @dev Supply 1 to 16 nonzero sizes in 18-decimal units. Ties prefer the lower route ID, then input order.
+    /// If the provider's read budget is too small, split the list across calls at the same block.
+    function checkerForSizes(uint128[] calldata sizes) external view returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete);
 
     function status() external view returns (KeeperStatus memory);
 
