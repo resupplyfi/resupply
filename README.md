@@ -48,9 +48,9 @@ forge script script/actions/DeployRouterSwappers.s.sol:DeployRouterSwappers \
 
 ## Redemption keeper
 
-After the checker upgrade, use the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol) at the mainnet operator proxy. Run `forge build` to generate the ABI. Check `operator.approvedCallers(signerAddress)` once at startup. Anyone can read quotes.
+After the upgrade, quote and execute on the same mainnet operator proxy. Run `forge build` to generate the [keeper ABI](src/interfaces/IRedemptionOperatorKeeper.sol). Anyone can read quotes. Check `operator.approvedCallers(signerAddress)` once at startup.
 
-With ethers v5, choose one read per block. Set `gasPrice` to the expected effective fee in wei, including the tip. All sizes use 18 decimals, including USDC-funded routes.
+With ethers v5, start with `checker()` once per block. Set `gasPrice` to the expected effective fee in wei, including the tip. All sizes use 18 decimals, including USDC-funded routes.
 
 ```js
 const { Contract, utils } = require("ethers")
@@ -65,9 +65,13 @@ const quote = await operator.checker({ gasPrice })
 // const quote = await operator.checkerForSizes([wad("5000"), wad("12500")], { gasPrice })
 ```
 
-Record `quote.state` and `quote.incomplete`. A partial search can still return an executable quote. Treat a failed read as an error and retry. Use `eth_call` for discovery and estimate gas only for the returned transaction.
+All three reads share the same profit and gas policy. Use `eth_call` for discovery and estimate gas only for execution. Log `quote.state` and `quote.incomplete` separately. A partial search can still return a usable quote.
 
-When `quote.canExec` is true, send `quote.execPayload` unchanged to `operator.address` from the approved signer. Keep `maxFeePerGas` at or below `quote.maxGasPrice` and refresh the quote if it becomes stale. All three reads share the configured profit and gas policy.
+- **Send** `quote.execPayload` unchanged to `operator.address` from the approved signer only when `quote.canExec` is true. Keep `maxFeePerGas` at or below `quote.maxGasPrice` and refresh stale quotes.
+- **Alert** on `NotConfigured` (1), `SearchFailed` (3), `EthPriceUnavailable` (5) or `GasPriceNotSet` (6). Log and retry failed RPC calls.
+- **Skip** when there is no opportunity, profit is below the minimum or gas exceeds the cap.
+
+If a list exceeds your provider’s read limit, split it across `checkerForSizes` calls with the same `blockTag` and `gasPrice`. Simulate each ready payload from the approved signer at that block. Compare the returned crvUSD profits and send only one payload. A successful execution invalidates the other quotes.
 
 ## Security
 

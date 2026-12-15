@@ -268,7 +268,9 @@ contract RedemptionOperator is BaseUpgradeableOperator, ReentrancyGuardUpgradeab
     /// @inheritdoc IRedemptionOperatorKeeper
     function checkerForSizes(uint128[] calldata sizes) external view override returns (bool canExec, bytes memory execPayload, uint256 maxGasPrice, KeeperState state, bool incomplete) {
         require(sizes.length != 0 && sizes.length <= MAX_CUSTOM_SIZES, "invalid size count");
-        for (uint256 i = 0; i < sizes.length; i++) require(sizes[i] != 0, "invalid size");
+        for (uint256 i = 0; i < sizes.length; i++) {
+            require(sizes[i] != 0, "invalid size");
+        }
         return _checker(_status(_keeperConfig, sizes));
     }
 

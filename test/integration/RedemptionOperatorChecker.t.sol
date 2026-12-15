@@ -70,13 +70,13 @@ contract SearchHandlerMock {
 /// @dev Uses all the gas it is given.
 contract GasBurningHandlerMock {
     function previewRedeem(address, uint256) external view returns (uint256, uint256, uint256) {
-        while (gasleft() > 0) {}
+        while (gasleft() > 0) { }
         return (0, 0, 0);
     }
 }
 
 contract EmptyPairMock is RedemptionPairMock {
-    constructor(address _underlying, address _collateral) RedemptionPairMock(_underlying, _collateral) {}
+    constructor(address _underlying, address _collateral) RedemptionPairMock(_underlying, _collateral) { }
 
     function totalBorrow() external pure override returns (uint128, uint128) {
         return (0, 0);
@@ -463,7 +463,9 @@ contract RedemptionOperatorCheckerTest is Setup {
     function test_CustomSearch_LegacyGridFitsReadBudget() public {
         _configure(_config(1e15));
         uint128[] memory sizes = new uint128[](16);
-        for (uint128 i = 0; i < sizes.length; i++) sizes[i] = (i + 1) * 5000e18;
+        for (uint128 i = 0; i < sizes.length; i++) {
+            sizes[i] = (i + 1) * 5000e18;
+        }
         uint256 beforeGas = gasleft();
         (bool canExec,,,,) = keeper.checkerForSizes{ gas: 50_000_000 }(sizes);
         uint256 used = beforeGas - gasleft();
