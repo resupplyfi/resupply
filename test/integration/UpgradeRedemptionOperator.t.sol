@@ -36,17 +36,13 @@ contract UpgradeRedemptionOperatorTest is Test {
             operator.isProfitable(size * 1e18);
         }
 
-        // The single-call search covers the same block. Keepers read it with a gas price.
+        // At this block some legacy previews revert, but the remaining quotes are unprofitable.
         vm.txGasPrice(1 gwei);
-        IRedemptionOperatorKeeper.KeeperStatus memory current = operator.status();
-        assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.NotConfigured));
-        assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.SearchFailed));
-        assertNotEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
-        assertGt(current.pairs, 0);
-        assertGt(current.quotes, 0);
-        (bool canExec, bytes memory payload,,,) = operator.checker();
-        assertEq(canExec, current.state == IRedemptionOperatorKeeper.KeeperState.Ready);
-        assertEq(payload.length != 0, canExec);
+        (bool canExec, bytes memory payload,, IRedemptionOperatorKeeper.KeeperState state, bool incomplete) = operator.checker();
+        assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.NoOpportunity));
+        assertTrue(incomplete);
+        assertFalse(canExec);
+        assertEq(payload.length, 0);
 
         vm.expectRevert("unexpected implementation");
         script.run();

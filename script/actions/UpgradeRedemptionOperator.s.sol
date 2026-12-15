@@ -16,12 +16,16 @@ contract UpgradeRedemptionOperator is SafeHelper, CreateXHelper {
     address internal constant PROXY = Protocol.OPERATOR_REDEMPTION_PROXY;
     address internal constant CURRENT_IMPLEMENTATION = 0x6B7Cde3f1BCeD8E4Cb7150Ba47e20BE71436d8a4;
 
-    // Keeper policy installed by the upgrade. The manager can change it at any time.
-    uint128 internal constant MIN_NOTIONAL = 5000e18;
-    uint128 internal constant MAX_NOTIONAL = 320_000e18;
-    uint128 internal constant MIN_PROFIT = 10e18;
-    uint32 internal constant EXECUTION_GAS = 1_500_000;
-    uint16 internal constant MAX_GAS_SHARE_BPS = 5000;
+    /// @notice Initial keeper policy. The manager can update it after the upgrade.
+    function keeperConfig() public pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
+        return IRedemptionOperatorKeeper.KeeperConfig({
+            minNotional: 5000e18,
+            maxNotional: 320_000e18,
+            minProfit: 10e18, // crvUSD
+            executionGas: 1_500_000,
+            maxGasShareBps: 5000 // half the expected profit
+        });
+    }
 
     /// @notice Simulate both calls without loading a signing wallet.
     function run() external returns (address) {
@@ -48,8 +52,7 @@ contract UpgradeRedemptionOperator is SafeHelper, CreateXHelper {
         bytes memory result = addToBatch(address(createXFactory), encodeCREATE3Deployment(salt, initCode));
         implementation = abi.decode(result, (address));
 
-        // Upgrade through Core and install the keeper policy in the same call.
-        // The proxy is not reinitialized and its allowances are unchanged.
+        // Upgrade the proxy while preserving the manager and token approvals.
         addToBatch(
             Protocol.OPERATOR_UPGRADE,
             abi.encodeCall(
@@ -57,7 +60,7 @@ contract UpgradeRedemptionOperator is SafeHelper, CreateXHelper {
                 (
                     PROXY,
                     implementation,
-                    abi.encodeCall(RedemptionOperator.setKeeperConfig, (keeperConfig()))
+                    abi.encodeCall(RedemptionOperator.setKeeperConfig, (keeperConfig())) // install the policy as Core
                 )
             )
         );
@@ -66,15 +69,5 @@ contract UpgradeRedemptionOperator is SafeHelper, CreateXHelper {
         require(Upgrades.getImplementationAddress(PROXY) == implementation, "upgrade failed");
         console.log("RedemptionOperator proxy", PROXY);
         console.log("New implementation", implementation);
-    }
-
-    function keeperConfig() public pure returns (IRedemptionOperatorKeeper.KeeperConfig memory) {
-        return IRedemptionOperatorKeeper.KeeperConfig({
-            minNotional: MIN_NOTIONAL,
-            maxNotional: MAX_NOTIONAL,
-            minProfit: MIN_PROFIT, // crvUSD
-            executionGas: EXECUTION_GAS,
-            maxGasShareBps: MAX_GAS_SHARE_BPS // gas may cost up to half the expected profit
-        });
     }
 }

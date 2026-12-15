@@ -75,14 +75,6 @@ contract GasBurningHandlerMock {
     }
 }
 
-contract EmptyPairMock is RedemptionPairMock {
-    constructor(address _underlying, address _collateral) RedemptionPairMock(_underlying, _collateral) { }
-
-    function totalBorrow() external pure override returns (uint128, uint128) {
-        return (0, 0);
-    }
-}
-
 contract RedemptionOperatorCheckerTest is Setup {
     uint256 internal constant FORK_BLOCK = 25_726_592;
     uint8 internal constant ROUTE_CRVUSD_TO_CRVUSD = 1;
@@ -90,8 +82,6 @@ contract RedemptionOperatorCheckerTest is Setup {
     uint8 internal constant ROUTE_USDC_TO_FRXUSD = 3;
     // Peak profit of the synthetic pool is 700 crvUSD at 70,000 crvUSD.
     uint256 internal constant SYNTHETIC_DEPTH = 7_000_000e18;
-    // Default gas price for reads, as a keeper would send with `eth_call`.
-    uint256 internal constant READ_GAS_PRICE = 1;
 
     RedemptionOperator public operator;
     IRedemptionOperator public keeper;
@@ -115,7 +105,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.prank(address(core));
         registry.setAddress("REDEMPTION_OPERATOR", proxy);
         vm.fee(0);
-        vm.txGasPrice(READ_GAS_PRICE);
+        vm.txGasPrice(1); // A fee-aware read at 1 wei.
     }
 
     // Configuration
@@ -192,7 +182,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     // Size search
 
     function test_Search_TriesEverySizeThenRefinesAroundPeak() public {
-        address pair = _syntheticLane(SYNTHETIC_DEPTH);
+        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_configNoGasCap(1e18));
         // Every doubling is quoted, including sizes past the peak.
         vm.expectCall(operator.reusdScrvPool(), abi.encodeCall(ICurveExchange.get_dy, (operator.scrvIndex(), operator.reusdIndexScrv(), 320_000e18)), 1);
@@ -212,12 +202,11 @@ contract RedemptionOperatorCheckerTest is Setup {
         // Pair A charges 0.95% up to 6,000 reUSD and 1.95% above. Pair B charges 1.5%. Pair A is best
         // at 5,000, profit dips at 10,000 where pair B takes over, then rises to pair B's peak near 50,000.
         SearchHandlerMock handler = new SearchHandlerMock();
-        RedemptionVaultMock vault = new RedemptionVaultMock();
-        address pairA = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
-        address pairB = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
+        address[] memory pairs = _mockCrvUsdPairs(21_000_000e18, address(handler), 2);
+        address pairA = pairs[0];
+        address pairB = pairs[1];
         handler.setFee(pairA, 95, 6000e18, 195);
         handler.setFee(pairB, 150, 0, 0);
-        _syntheticFunding(21_000_000e18, address(handler), _pairs(pairA, pairB));
         _configure(_configNoGasCap(1e18));
 
         (address firstPair, uint256 atFirstSize,,,,) = keeper.isProfitable(5000e18);
@@ -233,7 +222,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Search_ContinuesPastSizesBelowThePairMinimum() public {
-        address pair = _syntheticLane(SYNTHETIC_DEPTH);
+        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
         IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
         config.minNotional = 50e18;
         config.maxNotional = 10_000e18;
@@ -248,7 +237,7 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Search_TriesEverySizeWhenNoneIsProfitable() public {
         // At 5,000 crvUSD the pool returns 4,850 reUSD. From 160,000 it returns nothing.
-        _syntheticLane(1e23);
+        _mockSinglePair(1e23);
         _configure(_configNoGasCap(1e18));
 
         IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
@@ -264,7 +253,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Search_StopsAtMaxNotional() public {
-        _syntheticLane(SYNTHETIC_DEPTH * 100);
+        _mockSinglePair(SYNTHETIC_DEPTH * 100);
         IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
         config.maxNotional = 30_000e18;
         _configure(config);
@@ -277,12 +266,12 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Search_SkipsPairsWithoutDebtAndRetriesFailedPairs() public {
         SearchHandlerMock handler = new SearchHandlerMock();
-        RedemptionVaultMock vault = new RedemptionVaultMock();
-        address empty = address(new EmptyPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
-        address failing = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
-        address healthy = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(vault)));
+        address[] memory pairs = _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(handler), 3);
+        address empty = pairs[0];
+        address failing = pairs[1];
+        address healthy = pairs[2];
+        vm.mockCall(empty, abi.encodeCall(IResupplyPair.totalBorrow, ()), abi.encode(uint128(0), uint128(0)));
         handler.setFailing(failing);
-        _syntheticFunding(SYNTHETIC_DEPTH, address(handler), _pairs(empty, failing, healthy));
         _configure(_configNoGasCap(1e18));
         vm.expectCall(address(handler), abi.encodeWithSelector(IRedemptionHandler.previewRedeem.selector, empty), 0);
 
@@ -309,9 +298,8 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Search_FailedWhenEveryPreviewReverts() public {
         SearchHandlerMock handler = new SearchHandlerMock();
-        address pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
-        handler.setFailing(pair);
-        _syntheticFunding(SYNTHETIC_DEPTH, address(handler), _pairs(pair));
+        address[] memory pairs = _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(handler), 1);
+        handler.setFailing(pairs[0]);
         _configure(_configNoGasCap(1e18));
 
         IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
@@ -327,8 +315,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Search_RevertsWhenAPreviewRunsOutOfGas() public {
-        address pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
-        _syntheticFunding(SYNTHETIC_DEPTH, address(new GasBurningHandlerMock()), _pairs(pair));
+        _mockCrvUsdPairs(SYNTHETIC_DEPTH, address(new GasBurningHandlerMock()), 1);
         _configure(_configNoGasCap(1e18));
 
         // Counting the preview as reverted would hide that the call needed more gas. Forge's default
@@ -347,7 +334,8 @@ contract RedemptionOperatorCheckerTest is Setup {
         // Real frxUSD pairs and funding, with a crvUSD loan route that buys far more frxUSD than usual.
         _onlyFrxUsdPairs();
         _configure(_configNoGasCap(1e15));
-        vm.mockCall(operator.crvUsdFrxUsdPool(), _crvUsdToFrxUsdQuote(), abi.encode(6000e18));
+        bytes memory swap = abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
+        vm.mockCall(operator.crvUsdFrxUsdPool(), swap, abi.encode(6000e18));
         // The USDC route is available and still quoted.
         vm.expectCall(operator.frxUsdCustodian(), abi.encodeWithSelector(IERC4626.previewDeposit.selector));
 
@@ -405,7 +393,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_CustomSearch_ExactSizesAndRangeLeaveDefaultsIntact() public {
-        address pair = _syntheticLane(SYNTHETIC_DEPTH);
+        address pair = _mockSinglePair(SYNTHETIC_DEPTH);
         IRedemptionOperatorKeeper.KeeperConfig memory config = _configNoGasCap(1e18);
         config.maxNotional = 20_000e18;
         _configure(config);
@@ -426,7 +414,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_CustomSearch_SharesProfitAndGasChecks() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_config(690e18));
         _mockEthUsd(2000e8, block.timestamp);
         uint128[] memory sizes = new uint128[](1);
@@ -440,7 +428,7 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertEq(uint8(state), uint8(IRedemptionOperatorKeeper.KeeperState.GasPriceNotSet));
     }
 
-    function test_CustomSearch_ExecutesSameQuoteOnFork() public {
+    function test_CustomSearch_MatchesDefaultPayloadOnFork() public {
         _configure(_config(1e15));
         IRedemptionOperatorKeeper.KeeperStatus memory quote = keeper.status();
         uint128[] memory sizes = new uint128[](1);
@@ -452,12 +440,6 @@ contract RedemptionOperatorCheckerTest is Setup {
         assertEq(payload, defaultPayload);
         (, bytes memory rangePayload,,,) = keeper.checkerForRange(sizes[0], sizes[0]);
         assertEq(payload, rangePayload);
-
-        vm.prank(bot);
-        (bool success, bytes memory result) = address(operator).call(payload);
-        assertTrue(success);
-        assertGe(abi.decode(result, (uint256)), quote.minProfit);
-        assertEq(keeper.executionCount(), 1);
     }
 
     function test_CustomSearch_LegacyGridFitsReadBudget() public {
@@ -477,7 +459,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     // Policy
 
     function test_Status_BelowMinProfit() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_configNoGasCap(1_000_000e18));
         IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
         assertEq(uint8(current.state), uint8(IRedemptionOperatorKeeper.KeeperState.BelowMinProfit));
@@ -488,7 +470,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Status_GasCapFromExpectedProfit() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_config(1e18));
         _mockEthUsd(2000e8, block.timestamp);
 
@@ -511,7 +493,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Status_GasPriceNotSet() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_config(1e18));
         _mockEthUsd(2000e8, block.timestamp);
 
@@ -531,7 +513,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Status_MinProfitFloorWhenGasBudgetIsSmall() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         IRedemptionOperatorKeeper.KeeperConfig memory config = _config(600e18);
         config.maxGasShareBps = 100;
         _configure(config);
@@ -540,7 +522,7 @@ contract RedemptionOperatorCheckerTest is Setup {
     }
 
     function test_Status_EthPriceUnavailable() public {
-        _syntheticLane(SYNTHETIC_DEPTH);
+        _mockSinglePair(SYNTHETIC_DEPTH);
         _configure(_config(1e18));
 
         _mockEthUsd(2000e8, block.timestamp - 1 days - 1);
@@ -564,12 +546,12 @@ contract RedemptionOperatorCheckerTest is Setup {
 
     function test_Checker_PayloadExecutesOnFork() public {
         _configure(_config(1e15));
-        uint256 gasPrice = keeper.status().maxGasPrice / 2;
-        vm.txGasPrice(gasPrice);
+        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        vm.txGasPrice(current.maxGasPrice / 2);
 
         (bool canExec, bytes memory payload, uint256 maxGasPrice,,) = keeper.checker();
         assertTrue(canExec, "fork block has an opportunity");
-        IRedemptionOperatorKeeper.KeeperStatus memory current = keeper.status();
+        assertEq(maxGasPrice, current.maxGasPrice);
         assertEq(payload, abi.encodeCall(IRedemptionOperatorKeeper.execute, (current.pair, current.routeId, current.loanAmount, current.minProfit, maxGasPrice, 0)));
 
         uint256 treasuryBefore = IERC20(operator.crvUsd()).balanceOf(operator.treasury());
@@ -678,31 +660,18 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.mockCall(operator.ethUsdFeed(), abi.encodeCall(IChainlinkOracle.latestRoundData, ()), abi.encode(uint80(1), answer, updatedAt, updatedAt, uint80(1)));
     }
 
-    function _pairs(address a) internal pure returns (address[] memory pairs) {
-        pairs = new address[](1);
-        pairs[0] = a;
+    function _mockSinglePair(uint256 depth) internal returns (address) {
+        return _mockCrvUsdPairs(depth, address(new SearchHandlerMock()), 1)[0];
     }
 
-    function _pairs(address a, address b) internal pure returns (address[] memory pairs) {
-        pairs = new address[](2);
-        pairs[0] = a;
-        pairs[1] = b;
-    }
+    /// @dev Set up crvUSD pairs with a shared pool and disable the frxUSD routes.
+    function _mockCrvUsdPairs(uint256 depth, address handler, uint256 count) internal returns (address[] memory pairs) {
+        address vault = address(new RedemptionVaultMock());
+        pairs = new address[](count);
+        for (uint256 i = 0; i < count; i++) {
+            pairs[i] = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, vault));
+        }
 
-    function _pairs(address a, address b, address c) internal pure returns (address[] memory pairs) {
-        pairs = new address[](3);
-        pairs[0] = a;
-        pairs[1] = b;
-        pairs[2] = c;
-    }
-
-    /// @dev One crvUSD pair with a synthetic route 1 profit curve, and frxUSD routes disabled.
-    function _syntheticLane(uint256 depth) internal returns (address pair) {
-        pair = address(new RedemptionPairMock(Mainnet.CRVUSD_ERC20, address(new RedemptionVaultMock())));
-        _syntheticFunding(depth, address(new SearchHandlerMock()), _pairs(pair));
-    }
-
-    function _syntheticFunding(uint256 depth, address handler, address[] memory pairs) internal {
         vm.etch(operator.sCrvUsd(), address(new IdentityVaultMock()).code);
         vm.etch(operator.reusdScrvPool(), address(new ConcaveReusdPoolMock(depth)).code);
         vm.mockCall(operator.crvUsdFlashLender(), abi.encodeWithSelector(IERC3156FlashLender.flashFee.selector), abi.encode(0));
@@ -710,10 +679,6 @@ contract RedemptionOperatorCheckerTest is Setup {
         vm.mockCall(operator.frxUsd(), abi.encodeCall(IFrxUsd.isPaused, ()), abi.encode(true));
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.redemptionHandler.selector), abi.encode(handler));
         vm.mockCall(address(registry), abi.encodeWithSelector(IResupplyRegistry.getAllPairAddresses.selector), abi.encode(pairs));
-    }
-
-    function _crvUsdToFrxUsdQuote() internal view returns (bytes memory) {
-        return abi.encodeWithSelector(ICurveExchange.get_dy.selector, operator.crvUsdIndexFrxPool(), operator.frxUsdIndexFrxPool());
     }
 
     function _onlyFrxUsdPairs() internal {

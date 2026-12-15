@@ -51,7 +51,7 @@ contract RedemptionPairMock {
         return type(uint256).max;
     }
 
-    function totalBorrow() external pure virtual returns (uint128 amount, uint128 shares) {
+    function totalBorrow() external pure returns (uint128 amount, uint128 shares) {
         return (1_000_000e18, 1_000_000e18);
     }
 }
