@@ -6,6 +6,8 @@ import { BaseAction } from "script/actions/dependencies/BaseAction.sol";
 import { CreateXHelper } from "script/utils/CreateXHelper.sol";
 import { SafeHelper } from "script/utils/SafeHelper.sol";
 import { Protocol } from "src/Constants.sol";
+import { SoftPauseAuthHook } from "src/dao/auth/SoftPauseAuthHook.sol";
+import { GuardianUpgradeable } from "src/dao/operators/GuardianUpgradeable.sol";
 import { IUpgradeOperator } from "src/interfaces/IUpgradeOperator.sol";
 
 contract DeployGuardianSoftPause is SafeHelper, CreateXHelper, BaseAction {
@@ -26,13 +28,13 @@ contract DeployGuardianSoftPause is SafeHelper, CreateXHelper, BaseAction {
 
     function buildBatch() internal {
         // 1. Deploy the hook that limits the Guardian's setBorrowLimit permission to 1 wei
-        hook = _deploy("SoftPauseAuthHook", vm.getCode("SoftPauseAuthHook.sol:SoftPauseAuthHook"));
+        hook = _deploy("SoftPauseAuthHook", type(SoftPauseAuthHook).creationCode);
         require(hook == Protocol.SOFT_PAUSE_AUTH_HOOK, "unexpected hook address");
 
         // 2. Deploy the Guardian implementation and upgrade the proxy
         guardianImplementation = _deploy(
             "GuardianUpgradeable softPausePair",
-            vm.getCode("GuardianUpgradeable.sol:GuardianUpgradeable")
+            type(GuardianUpgradeable).creationCode
         );
         addToBatch(
             Protocol.OPERATOR_UPGRADE,
