@@ -21,7 +21,6 @@ interface IGuardianUpgradeable {
     }
 
     function registry() external view returns (address);
-    function SOFT_PAUSE_BORROW_LIMIT() external view returns (uint256);
     function guardian() external view returns (address);
     function viewPermissions() external view returns (Permissions memory);
     function hasPermission(address target, bytes4 selector) external view returns (bool);

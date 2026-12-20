@@ -18,7 +18,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
 
     ICore public constant core = ICore(CORE);
     IResupplyRegistry public constant registry = IResupplyRegistry(0x10101010E0C3171D894B71B3400668aF311e7D94);
-    uint256 public constant SOFT_PAUSE_BORROW_LIMIT = 1;
+    uint256 internal constant SOFT_PAUSE_BORROW_LIMIT = 1;
     address public guardian;
     mapping(string => bool) public guardedRegistryKeys;
 
@@ -80,9 +80,10 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
      */
     function softPausePair(address pair) external onlyGuardian {
         uint256 borrowLimit = IResupplyPair(pair).borrowLimit();
-        // Also rejects a fully paused pair: raising its limit to 1 wei would restart its emissions
-        require(borrowLimit > SOFT_PAUSE_BORROW_LIMIT, "already paused");
+        // Raising a fully paused pair to 1 wei would restart its emissions
+        require(borrowLimit != 0, "pair is paused");
 
+        // Cancel even at 1 wei: a ramp waiting for its first update would raise the limit
         IBorrowLimitController borrowLimitController = _getBorrowLimitController();
         if (borrowLimitController.pairLimits(pair).startTime != 0) _cancelRamp(borrowLimitController, pair);
 

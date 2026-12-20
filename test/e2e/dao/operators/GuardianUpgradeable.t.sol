@@ -169,35 +169,39 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
     }
 
     function test_SoftPausePair_CancelsRamp() public {
-        // A ramp that starts at 1 wei would otherwise raise a soft paused limit again
-        vm.startPrank(address(core));
-        pair.setBorrowLimit(1);
-        borrowLimitController.setPairBorrowLimitRamp(address(pair), 100_000e18, block.timestamp + 7 days);
-        vm.stopPrank();
+        _startRampFromOneWei();
         skip(1 days);
         borrowLimitController.updatePairBorrowLimit(address(pair));
 
         vm.prank(guardian);
         guardianContract.softPausePair(address(pair));
 
-        IBorrowLimitController.PairBorrowLimit memory limitInfo =
-            IBorrowLimitController(address(borrowLimitController)).pairLimits(address(pair));
-        assertEq(limitInfo.startTime, 0, "ramp not cancelled");
-        skip(1 days);
-        vm.expectRevert("no ramp info");
-        borrowLimitController.updatePairBorrowLimit(address(pair));
+        _assertRampCancelled();
+    }
+
+    function test_SoftPausePair_CancelsRampBeforeFirstUpdate() public {
+        // The limit is already 1 wei, but the ramp's first update would raise it
+        _startRampFromOneWei();
+
+        vm.prank(guardian);
+        guardianContract.softPausePair(address(pair));
+
+        _assertRampCancelled();
+    }
+
+    function test_SoftPausePair_Repeatable() public {
+        vm.startPrank(guardian);
+        guardianContract.softPausePair(address(pair));
+        guardianContract.softPausePair(address(pair));
+        vm.stopPrank();
         assertEq(pair.borrowLimit(), 1);
     }
 
     function test_SoftPausePair_RevertsIfPaused() public {
         vm.startPrank(guardian);
-        guardianContract.softPausePair(address(pair));
-        vm.expectRevert("already paused");
-        guardianContract.softPausePair(address(pair));
-
-        // A fully paused pair must not get its emissions back
         guardianContract.pausePair(address(pair));
-        vm.expectRevert("already paused");
+        // A fully paused pair must not get its emissions back
+        vm.expectRevert("pair is paused");
         guardianContract.softPausePair(address(pair));
         vm.stopPrank();
         assertEq(pair.borrowLimit(), 0);
@@ -207,6 +211,23 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         vm.prank(address(1));
         vm.expectRevert("!guardian");
         guardianContract.softPausePair(address(pair));
+    }
+
+    function _startRampFromOneWei() internal {
+        vm.startPrank(address(core));
+        pair.setBorrowLimit(1);
+        borrowLimitController.setPairBorrowLimitRamp(address(pair), 100_000e18, block.timestamp + 7 days);
+        vm.stopPrank();
+    }
+
+    function _assertRampCancelled() internal {
+        IBorrowLimitController.PairBorrowLimit memory limitInfo =
+            IBorrowLimitController(address(borrowLimitController)).pairLimits(address(pair));
+        assertEq(limitInfo.startTime, 0, "ramp not cancelled");
+        skip(1 days);
+        vm.expectRevert("no ramp info");
+        borrowLimitController.updatePairBorrowLimit(address(pair));
+        assertEq(pair.borrowLimit(), 1);
     }
 
     function test_CancelProposal() public {
