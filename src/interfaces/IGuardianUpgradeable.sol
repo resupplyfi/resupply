@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 interface IGuardianUpgradeable {
     event GuardianSet(address indexed newGuardian);
     event PairPaused(address indexed pair);
+    event PairSoftPaused(address indexed pair, uint256 previousBorrowLimit);
     event GuardedRegistryKeySet(string key, bool indexed guarded);
 
     struct Permissions {
@@ -16,6 +17,7 @@ interface IGuardianUpgradeable {
         bool cancelRamp;
         bool updateRedemptionGuardSettings;
         bool setRateCalculator;
+        bool softPausePair;
     }
 
     function registry() external view returns (address);
@@ -29,6 +31,7 @@ interface IGuardianUpgradeable {
 
     function pauseAllPairs() external;
     function pausePair(address pair) external;
+    function softPausePair(address pair) external;
     function cancelProposal(uint256 proposalId) external;
     function updateProposalDescription(uint256 proposalId, string calldata newDescription) external;
     function setRegistryAddress(string memory _key, address _address) external;
