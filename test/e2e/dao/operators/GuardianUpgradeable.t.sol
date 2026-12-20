@@ -15,6 +15,7 @@ import { IRouterSwapper } from "src/interfaces/IRouterSwapper.sol";
 import { IBorrowLimitController } from "src/interfaces/IBorrowLimitController.sol";
 import { IInsurancePool } from "src/interfaces/IInsurancePool.sol";
 import { IRedemptionHandler } from "src/interfaces/IRedemptionHandler.sol";
+import { IResupplyPairErrors } from "src/protocol/pair/IResupplyPairErrors.sol";
 
 contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
     address public guardian = Protocol.DEPLOYER;
@@ -24,6 +25,7 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
 
     event GuardianSet(address indexed newGuardian);
     event PairPaused(address indexed pair);
+    event PairSoftPaused(address indexed pair, uint256 previousBorrowLimit);
     event GuardedRegistryKeySet(string key, bool indexed guarded);
 
     function setUp() public override {
@@ -86,6 +88,7 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         setOperatorPermission(address(guardianContract), address(0), IInsurancePool.setWithdrawTimers.selector, true);
         setOperatorPermission(address(guardianContract), address(redemptionHandler), IRedemptionHandler.updateGuardSettings.selector, true);
         setOperatorPermission(address(guardianContract), address(0), IResupplyPair.setRateCalculator.selector, true);
+        setOperatorPermission(address(guardianContract), address(0), IResupplyPair.setBorrowLimit.selector, true);
     }
 
     function test_GuardianSet() public {
@@ -134,6 +137,76 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         vm.prank(address(1));
         vm.expectRevert("!guardian");
         guardianContract.pausePair(address(pair));
+    }
+
+    function test_SoftPausePair() public {
+        uint256 borrowLimit = pair.borrowLimit();
+        assertGt(borrowLimit, 1);
+
+        vm.expectEmit(true, false, false, true, address(guardianContract));
+        emit PairSoftPaused(address(pair), borrowLimit);
+        vm.prank(guardian);
+        guardianContract.softPausePair(address(pair));
+
+        assertEq(pair.borrowLimit(), 1);
+        assertGt(rewardHandler.getPairRate(address(pair), 7 days, 1e18), 0, "emissions weight should be kept");
+    }
+
+    function test_SoftPausePair_BlocksBorrows() public {
+        // pairs[0]'s lend vault is closed to deposits at the fork block, so borrow against pairs[5]
+        IResupplyPair borrowPair = IResupplyPair(pairs[5]);
+        IERC20 underlying = IERC20(borrowPair.underlying());
+        uint256 borrowAmount = borrowPair.minimumBorrowAmount();
+        deal(address(underlying), address(this), borrowAmount * 4);
+        underlying.approve(address(borrowPair), type(uint256).max);
+        borrowPair.borrow(borrowAmount, borrowAmount * 2, address(this));
+
+        vm.prank(guardian);
+        guardianContract.softPausePair(address(borrowPair));
+
+        vm.expectPartialRevert(IResupplyPairErrors.InsufficientDebtAvailable.selector);
+        borrowPair.borrow(borrowAmount, borrowAmount * 2, address(this));
+    }
+
+    function test_SoftPausePair_CancelsRamp() public {
+        // A ramp that starts at 1 wei would otherwise raise a soft paused limit again
+        vm.startPrank(address(core));
+        pair.setBorrowLimit(1);
+        borrowLimitController.setPairBorrowLimitRamp(address(pair), 100_000e18, block.timestamp + 7 days);
+        vm.stopPrank();
+        skip(1 days);
+        borrowLimitController.updatePairBorrowLimit(address(pair));
+
+        vm.prank(guardian);
+        guardianContract.softPausePair(address(pair));
+
+        IBorrowLimitController.PairBorrowLimit memory limitInfo =
+            IBorrowLimitController(address(borrowLimitController)).pairLimits(address(pair));
+        assertEq(limitInfo.startTime, 0, "ramp not cancelled");
+        skip(1 days);
+        vm.expectRevert("no ramp info");
+        borrowLimitController.updatePairBorrowLimit(address(pair));
+        assertEq(pair.borrowLimit(), 1);
+    }
+
+    function test_SoftPausePair_RevertsIfPaused() public {
+        vm.startPrank(guardian);
+        guardianContract.softPausePair(address(pair));
+        vm.expectRevert("already paused");
+        guardianContract.softPausePair(address(pair));
+
+        // A fully paused pair must not get its emissions back
+        guardianContract.pausePair(address(pair));
+        vm.expectRevert("already paused");
+        guardianContract.softPausePair(address(pair));
+        vm.stopPrank();
+        assertEq(pair.borrowLimit(), 0);
+    }
+
+    function test_SoftPausePair_NotGuardian() public {
+        vm.prank(address(1));
+        vm.expectRevert("!guardian");
+        guardianContract.softPausePair(address(pair));
     }
 
     function test_CancelProposal() public {
@@ -246,6 +319,7 @@ contract GuardianUpgradeableTest is Setup, BaseUpgradeableOperatorTest {
         // assertTrue(permissions.setRegistryAddress, "setRegistryAddress should be true");
         assertTrue(permissions.revokeSwapperApprovals, "revokeSwapperApprovals should be true");
         assertTrue(permissions.setRateCalculator, "setRateCalculator should be true");
+        assertTrue(permissions.softPausePair, "softPausePair should be true");
     }
 
     function test_ViewPermissions_NoPermissions() public {
