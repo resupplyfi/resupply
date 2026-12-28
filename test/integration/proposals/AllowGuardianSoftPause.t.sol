@@ -7,6 +7,7 @@ import { Protocol } from "src/Constants.sol";
 import { GuardianUpgradeable } from "src/dao/operators/GuardianUpgradeable.sol";
 import { ICore } from "src/interfaces/ICore.sol";
 import { IResupplyPair } from "src/interfaces/IResupplyPair.sol";
+import { IRewards } from "src/interfaces/IRewards.sol";
 import { IVoter } from "src/interfaces/IVoter.sol";
 import { BaseProposalTest } from "test/integration/proposals/BaseProposalTest.sol";
 
@@ -84,6 +85,29 @@ contract AllowGuardianSoftPauseTest is BaseProposalTest {
         }
     }
 
+    function test_SoftPauseKeepsEmissionsAndHardPauseStopsThem() public {
+        _passProposal();
+        IResupplyPair pair = IResupplyPair(_livePair());
+        IRewards pairEmissions = IRewards(rewardHandler.pairEmissions());
+
+        vm.prank(guardian);
+        GUARDIAN.softPausePair(address(pair));
+        _distributeNextEpoch(pair);
+        assertGt(pairEmissions.balanceOf(address(pair)), 0, "soft pause cut emissions");
+
+        // A soft paused pair can still be fully paused
+        vm.prank(guardian);
+        GUARDIAN.pausePair(address(pair));
+        assertEq(pair.borrowLimit(), 0, "pair not fully paused");
+        _distributeNextEpoch(pair);
+        assertEq(pairEmissions.balanceOf(address(pair)), 0, "full pause kept emissions");
+
+        // Unpausing returns to the soft pause, not to the original limit
+        vm.prank(address(core));
+        pair.unpause();
+        assertEq(pair.borrowLimit(), 1, "unpause lifted the soft pause");
+    }
+
     function test_HookLimitsGuardianToSoftPause() public {
         _passProposal();
         address pair = _livePair();
@@ -107,6 +131,13 @@ contract AllowGuardianSoftPauseTest is BaseProposalTest {
         uint256 proposalId = createProposal(script.buildProposalCalldata());
         simulatePassingVote(proposalId);
         executeProposal(proposalId);
+    }
+
+    /// @dev Pair emission weights are set when a pair's fees are withdrawn, once per epoch
+    function _distributeNextEpoch(IResupplyPair pair) internal {
+        skip(core.epochLength());
+        feeDepositController.distribute();
+        pair.withdrawFees();
     }
 
     function _livePair() internal view returns (address) {
