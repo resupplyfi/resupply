@@ -18,6 +18,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
 
     ICore public constant core = ICore(CORE);
     IResupplyRegistry public constant registry = IResupplyRegistry(0x10101010E0C3171D894B71B3400668aF311e7D94);
+    uint256 internal constant SOFT_PAUSE_BORROW_LIMIT = 1;
     address public guardian;
     mapping(string => bool) public guardedRegistryKeys;
 
@@ -31,10 +32,12 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         bool cancelRamp;
         bool updateRedemptionGuardSettings;
         bool setRateCalculator;
+        bool softPausePair;
     }
 
     event GuardianSet(address indexed newGuardian);
     event PairPaused(address indexed pair);
+    event PairSoftPaused(address indexed pair, uint256 previousBorrowLimit);
     event GuardedRegistryKeySet(string key, bool indexed guarded);
 
     modifier onlyGuardian() {
@@ -66,6 +69,29 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
 
     function pausePair(address pair) external onlyGuardian {
         _pausePair(pair);
+    }
+
+    /**
+        @notice Stop new borrows on a pair without cutting off its emissions
+        @dev Sets the borrow limit to 1 wei instead of 0: emissions only go to pairs with a nonzero
+             limit, and 1 wei is below the minimum borrow. Any borrow limit ramp is cancelled so it
+             cannot raise the limit again. Only governance can restore the limit.
+        @param pair The pair to soft pause
+     */
+    function softPausePair(address pair) external onlyGuardian {
+        uint256 borrowLimit = IResupplyPair(pair).borrowLimit();
+        // Raising a fully paused pair to 1 wei would restart its emissions
+        require(borrowLimit != 0, "pair is paused");
+
+        // Cancel even at 1 wei: a ramp waiting for its first update would raise the limit
+        IBorrowLimitController borrowLimitController = _getBorrowLimitController();
+        if (borrowLimitController.pairLimits(pair).startTime != 0) _cancelRamp(borrowLimitController, pair);
+
+        core.execute(
+            pair,
+            abi.encodeWithSelector(IResupplyPair.setBorrowLimit.selector, SOFT_PAUSE_BORROW_LIMIT)
+        );
+        emit PairSoftPaused(pair, borrowLimit);
     }
 
     function cancelProposal(uint256 proposalId) external onlyGuardian {
@@ -126,11 +152,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         @param _pair The pair to cancel the ramp for
      */
     function cancelRamp(address _pair) external onlyGuardian {
-        address borrowLimitController = registry.getAddress("BORROW_LIMIT_CONTROLLER");
-        core.execute(
-            address(borrowLimitController),
-            abi.encodeWithSelector(IBorrowLimitController.cancelRamp.selector, _pair)
-        );
+        _cancelRamp(_getBorrowLimitController(), _pair);
     }
 
     function updateRedemptionGuardSettings(bool guardEnabled, uint256 priceThreshold) external onlyGuardian {
@@ -166,6 +188,13 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         emit PairPaused(pair);
     }
 
+    function _cancelRamp(IBorrowLimitController borrowLimitController, address pair) internal {
+        core.execute(
+            address(borrowLimitController),
+            abi.encodeWithSelector(IBorrowLimitController.cancelRamp.selector, pair)
+        );
+    }
+
     /**
         @notice Helper function to view the active permissions granted to this contract
         @return permissions struct with the active permissions
@@ -185,6 +214,7 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
         permissions.updateRedemptionGuardSettings =
             hasPermission(redemptionHandler, IRedemptionHandler.updateGuardSettings.selector);
         permissions.setRateCalculator = hasPermission(address(0), IResupplyPair.setRateCalculator.selector);
+        permissions.softPausePair = hasPermission(address(0), IResupplyPair.setBorrowLimit.selector);
         return permissions;
     }
 
@@ -197,6 +227,10 @@ contract GuardianUpgradeable is BaseUpgradeableOperator {
 
     function _getVoter() internal view returns (address) {
         return registry.getAddress("VOTER");
+    }
+
+    function _getBorrowLimitController() internal view returns (IBorrowLimitController) {
+        return IBorrowLimitController(registry.getAddress("BORROW_LIMIT_CONTROLLER"));
     }
 
     function _getRedemptionHandler() internal view returns (address) {
